@@ -411,7 +411,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         bot = UnifiedMemoryBot(db_path=db_path, extractor=FactExtractor(mode="mock"))
         t0 = time.perf_counter()
         for idx in range(count):
-            bot.add(
+            bot.store.add(
                 f"User benchmark fact {idx}: prefers profile-{idx % 10} on port {8000 + idx}.",
                 namespace="bench",
             )
