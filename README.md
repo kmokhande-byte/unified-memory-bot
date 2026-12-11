@@ -1,65 +1,55 @@
+<div align="center">
+
 # unified-memory-bot
 
-A unified, selective vector memory layer for AI tools. One SQLite file holds
-durable atomic facts; coding agents, web chats and CLI tools read and write the
-same brain through a REST API, an MCP stdio server, or MCP Streamable HTTP.
+**A unified, selective vector memory layer for AI tools — one SQLite WAL file shared across MCP, REST API, CLI, and Web UI.**
 
-Most "memory" implementations store every message and retrieve by embedding
-similarity. That fills the context window with noise. This project runs a
-retrieval-and-distillation pipeline instead:
+[![CI](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
+<kbd>Python 3.11+</kbd>
+<kbd>License: MIT</kbd>
+<kbd>MCP: stdio + Streamable HTTP</kbd>
+<kbd>Storage: SQLite WAL + FTS5</kbd>
 
-- **Extract** - an LLM gate turns raw conversation into a short list of atomic
-  facts (preferences, decisions, project state) and drops filler like "ok" or
-  "try again".
-- **Resolve** - each fact is compared with the most similar existing memories
-  and classified as `ADD`, `UPDATE`, `DELETE` or `SKIP`, so contradictions
-  ("I use MySQL" -> "We migrated to Postgres") replace stale facts instead of
-  accumulating next to them.
-- **Retrieve selectively** - semantic search plus FTS5 keyword search, merged
-  with a similarity cutoff and recency weighting, so only relevant, current
-  memories reach the model.
-- **Stay isolated** - every fact belongs to a namespace, so separate
-  projects, users or agents share one database without seeing or overwriting
-  each other's facts.
+[Quickstart](#quickstart) · [Architecture](#architecture) · [Web UI](#web-memory-explorer-ui) · [Comparison](#why-unified-memory-bot) · [MCP](#mcp) · [Benchmarks](#benchmarks) · [Contributing](#contributing)
+
+</div>
+
+- **Extract** — distill raw conversation turns into durable atomic facts and drop conversational filler.
+- **Resolve** — compare candidate facts against existing memories via `ADD`, `UPDATE`, `DELETE`, or `SKIP` to prevent stale contradictions.
+- **Retrieve selectively** — combine semantic vector similarity and FTS5 keyword search with similarity cutoffs and recency weighting.
+- **Stay isolated** — scope every memory to a namespace so separate projects, users, and agents safely share one database.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Clients
-        A[Coding agent / MCP]
-        B[Web chat / REST]
-        C[CLI tool]
-    end
-
-    A --> API[MCP server<br/>stdio + POST /mcp<br/>tools: add, search, list]
-    B --> REST[FastAPI REST API]
-    C --> REST
-
-    API --> BOT[UnifiedMemoryBot]
-    REST --> BOT
-
-    BOT --> EX[extractor.py<br/>LLM fact gate]
-    EX -->|atomic facts| RES[resolver.py<br/>ADD / UPDATE / DELETE / SKIP]
-    RES --> ST[(store.py<br/>SQLite + FTS5<br/>+ vectors)]
-    BOT --> RET[retriever.py<br/>hybrid search + cutoff<br/>+ recency weight]
-    RET --> ST
-    RET -->|selected facts| CTX[Context window]
+    A[Input] --> B[Extractor]
+    B --> C["Conflict Resolver<br/>(ADD / UPDATE / DELETE / SKIP)"]
+    C --> D["SQLite WAL<br/>(FTS5 + Float32 Vector Cache)"]
+    D --> E[Hybrid Retriever]
+    E --> F["MCP / REST / Web UI"]
 ```
 
-Pipeline for a write:
 
-```
-turns -> extractor -> [fact] -> resolver -> candidates (top 3-5)
-                                        -> ADD | UPDATE | DELETE | SKIP -> SQLite
-```
+## Why unified-memory-bot?
 
-Pipeline for a read:
+| Capability | unified-memory-bot | Mem0 | Zep / Graphiti | Letta | Basic SQLite MCP |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Deployment** | Single local SQLite WAL file (zero external DB) | Cloud or multi-store setup | Neo4j / Postgres + server | Stateful agent runtime | Local SQLite file |
+| **Conflict Resolution** | Built-in `ADD` / `UPDATE` / `DELETE` / `SKIP` | LLM-driven deduplication | Temporal knowledge graph | Agent-managed memory blocks | Append-only (manual cleanup) |
+| **Search** | Hybrid FTS5 + Float32 Vector Cache + recency | Vector + optional graph | Graph + hybrid search | Tool-based recall | Keyword or basic vector |
+| **Interfaces** | MCP (stdio + Streamable HTTP), REST, CLI, Web UI | SDK / Cloud REST API | SDK / REST / MCP | SDK / REST / ADE | MCP stdio only |
+| **Namespace Isolation** | First-class per-project/user/agent namespaces | User / Agent / Run IDs | Group / Session IDs | Per-agent state | Typically single store |
+| **Inspection & Lineage** | Built-in Web UI (`/ui`) + CLI (`inspect`, `status`) | Dashboard (cloud) | Graph explorer | ADE UI | Manual SQL queries |
 
-```
-query -> vector top-K + FTS5 top-K -> weighted merge -> similarity cutoff
-      -> recency boost -> top-N facts -> context block
-```
+## Web Memory Explorer (/ui)
+
+Start the HTTP server (`umemb` or `umemb serve`) and open the `/ui` route in your browser (default port `8000`) to inspect and test your memory store interactively:
+
+- **Overview Cards**: Live counts of total memories, active namespaces, vector cache size, and database health at a glance.
+- **Hybrid Search Playground**: Run queries across namespaces with adjustable top-`k` and minimum similarity thresholds, inspecting combined FTS5 keyword and cosine vector scores.
+- **Memory & Lineage Timeline**: Browse stored memories chronologically, inspect metadata and conflict-resolution history (`ADD` / `UPDATE` / `DELETE` / `SKIP`), and delete stale entries.
+- **`UMEMB_API_KEY` Support**: When `UMEMB_API_KEY` is set on the server, `/ui` prompts for the bearer key and attaches it to all API requests automatically.
 
 ## Quickstart
 
@@ -106,6 +96,9 @@ umemb import backup.jsonl [-n NEW_NAMESPACE]     # '-' reads stdin
 umemb health [--url http://127.0.0.1:8000]       # local stats or a remote probe
 umemb setup [--client claude|cursor|generic]     # ready-to-paste MCP client config
 umemb version
+umemb status
+umemb inspect ID
+umemb bench
 ```
 
 `--json` on `add`, `search` and `list` prints machine-readable output for
