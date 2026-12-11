@@ -2092,3 +2092,91 @@ class TestWritePathSpeedups:
         first = store.embed_query("how long is audit log retention")
         store.add("Retention for the trace log is thirty days.", namespace="cache")
         assert store.embed_query("how long is audit log retention") is first
+
+
+class TestFlagshipUiAndCli:
+    def test_ui_and_dashboard_endpoints(self, tmp_path: Path) -> None:
+        from src.server import UnifiedMemoryBot, create_app
+
+        bot = UnifiedMemoryBot(
+            db_path=str(tmp_path / "ui.db"),
+            extractor=FactExtractor(mode="mock"),
+        )
+        with TestClient(create_app(bot)) as client:
+            for path in ("/ui", "/dashboard"):
+                resp = client.get(path)
+                assert resp.status_code == 200
+                assert "text/html" in resp.headers.get("content-type", "")
+                assert __version__ in resp.text
+                assert "Hybrid Search Playground" in resp.text
+                assert "https://" not in resp.text
+                assert "<script src=" not in resp.text
+
+    def test_stats_requires_auth_when_api_key_set(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.server import UnifiedMemoryBot, create_app
+
+        monkeypatch.setenv("UMEMB_API_KEY", "secret-test-key")
+        bot = UnifiedMemoryBot(
+            db_path=str(tmp_path / "auth.db"),
+            extractor=FactExtractor(mode="mock"),
+        )
+        bot.add("User deploys services with Docker Compose.", namespace="ops")
+        with TestClient(create_app(bot)) as client:
+            assert client.get("/ui").status_code == 200
+            assert client.get("/stats").status_code == 401
+            authed = client.get(
+                "/stats", headers={"Authorization": "Bearer secret-test-key"}
+            )
+            assert authed.status_code == 200
+            data = authed.json()
+            assert data["active_memories"] >= 1
+            assert "ops" in data["namespaces"]
+            assert data["fts5"] is True
+
+    def test_cli_status_search_inspect_bench(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from src.server import UnifiedMemoryBot
+
+        monkeypatch.setenv("NO_COLOR", "1")
+        db_path = str(tmp_path / "cli.db")
+        bot = UnifiedMemoryBot(db_path=db_path, extractor=FactExtractor(mode="mock"))
+        added = bot.add("User prefers dark mode in the editor.", namespace="default")
+        memory_id = added["memory"]["id"]
+
+        assert cli.main(["status", "--db", db_path]) == 0
+        out = capsys.readouterr().out
+        assert "Unified Memory Bot Status" in out
+
+        assert cli.main(["status", "--db", db_path, "--json"]) == 0
+        status_json = json.loads(capsys.readouterr().out)
+        assert status_json["active_memories"] >= 1
+
+        assert cli.main(["search", "dark mode", "--db", db_path]) == 0
+        search_out = capsys.readouterr().out
+        assert memory_id in search_out
+
+        assert cli.main(["search", "dark mode", "--db", db_path, "--json"]) == 0
+        search_json = json.loads(capsys.readouterr().out)
+        assert len(search_json) >= 1
+
+        assert cli.main(["inspect", memory_id, "--db", db_path]) == 0
+        inspect_out = capsys.readouterr().out
+        assert memory_id in inspect_out
+
+        assert cli.main(["inspect", memory_id, "--db", db_path, "--json"]) == 0
+        inspect_json = json.loads(capsys.readouterr().out)
+        assert inspect_json["memory"]["id"] == memory_id
+
+        assert cli.main(["bench", "--count", "20"]) == 0
+        bench_out = capsys.readouterr().out
+        assert "Benchmark" in bench_out
+
+        assert cli.main(["bench", "--count", "20", "--json"]) == 0
+        bench_json = json.loads(capsys.readouterr().out)
+        assert bench_json["count"] == 20
