@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "unified-memory-bot"
-version = "1.2.0"
+version = "1.1.0"
 description = "Selective, unified vector memory layer for AI tools over SQLite + FTS5 + embeddings."
 readme = "README.md"
 requires-python = ">=3.11"
