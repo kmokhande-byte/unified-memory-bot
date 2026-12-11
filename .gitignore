@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Local memory database and logs
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.log
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

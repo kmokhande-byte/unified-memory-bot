@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unified-memory-bot"
+version = "1.0.0"
+description = "Selective, unified vector memory layer for AI tools over SQLite + FTS5 + embeddings."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+authors = [{ name = "unified-memory-bot contributors" }]
+keywords = ["memory", "mcp", "rag", "sqlite", "embeddings", "fastapi"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Libraries :: Application Frameworks",
+  "Typing :: Typed",
+]
+dependencies = [
+  "fastapi>=0.110,<1.0",
+  "uvicorn[standard]>=0.27,<1.0",
+  "pydantic>=2.6,<3.0",
+  "numpy>=1.26,<3.0",
+]
+
+[project.optional-dependencies]
+embeddings = ["fastembed>=0.2"]
+test = ["pytest>=8.0,<10.0", "httpx>=0.27,<1.0"]
+
+[project.scripts]
+umemb = "src.server:main"
+
+[tool.setuptools]
+packages = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+src = ["src", "tests", "scripts", "conftest.py"]
+
+[tool.ruff.lint]
+# Ruff's defaults (E4, E7, E9, F) kept explicit so the gate cannot drift.
+select = ["E4", "E7", "E9", "F"]

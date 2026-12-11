@@ -1,0 +1,565 @@
+# unified-memory-bot
+
+A unified, selective vector memory layer for AI tools. One SQLite file holds
+durable atomic facts; coding agents, web chats and CLI tools read and write the
+same brain through a REST API, an MCP stdio server, or MCP Streamable HTTP.
+
+Most "memory" implementations store every message and retrieve by embedding
+similarity. That fills the context window with noise. This project runs a
+retrieval-and-distillation pipeline instead:
+
+- **Extract** - an LLM gate turns raw conversation into a short list of atomic
+  facts (preferences, decisions, project state) and drops filler like "ok" or
+  "try again".
+- **Resolve** - each fact is compared with the most similar existing memories
+  and classified as `ADD`, `UPDATE`, `DELETE` or `SKIP`, so contradictions
+  ("I use MySQL" -> "We migrated to Postgres") replace stale facts instead of
+  accumulating next to them.
+- **Retrieve selectively** - semantic search plus FTS5 keyword search, merged
+  with a similarity cutoff and recency weighting, so only relevant, current
+  memories reach the model.
+- **Stay isolated** - every fact belongs to a namespace, so separate
+  projects, users or agents share one database without seeing or overwriting
+  each other's facts.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Clients
+        A[Coding agent / MCP]
+        B[Web chat / REST]
+        C[CLI tool]
+    end
+
+    A --> API[MCP server<br/>stdio + POST /mcp<br/>tools: add, search, list]
+    B --> REST[FastAPI REST API]
+    C --> REST
+
+    API --> BOT[UnifiedMemoryBot]
+    REST --> BOT
+
+    BOT --> EX[extractor.py<br/>LLM fact gate]
+    EX -->|atomic facts| RES[resolver.py<br/>ADD / UPDATE / DELETE / SKIP]
+    RES --> ST[(store.py<br/>SQLite + FTS5<br/>+ vectors)]
+    BOT --> RET[retriever.py<br/>hybrid search + cutoff<br/>+ recency weight]
+    RET --> ST
+    RET -->|selected facts| CTX[Context window]
+```
+
+Pipeline for a write:
+
+```
+turns -> extractor -> [fact] -> resolver -> candidates (top 3-5)
+                                        -> ADD | UPDATE | DELETE | SKIP -> SQLite
+```
+
+Pipeline for a read:
+
+```
+query -> vector top-K + FTS5 top-K -> weighted merge -> similarity cutoff
+      -> recency boost -> top-N facts -> context block
+```
+
+## Quickstart
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+
+cp .env.example .env            # optional; sensible defaults work with no keys
+python -m src.server            # REST API on http://127.0.0.1:8000
+python -m src.server --mcp      # MCP stdio server instead
+```
+
+Install the project instead to get the `umemb` entry point:
+
+```bash
+pip install -e .                # add extras: .[test], .[embeddings]
+umemb                           # same as: python -m src.server
+umemb --mcp                     # same as: python -m src.server --mcp
+umemb --help                    # every flag
+```
+
+With no `OPENAI_API_KEY`, the extractor runs its deterministic offline
+heuristic gate and embeddings use a local feature-hashing model, so the whole
+pipeline works with zero external services. Add `OPENAI_API_KEY` to switch the
+extractor to the LLM path (it falls back to the heuristic gate if a call fails).
+
+For stronger local semantic recall, install the optional backend and select it:
+
+```bash
+pip install fastembed
+UMEMB_EMBEDDING_PROVIDER=fastembed python -m src.server   # BAAI/bge-small-en-v1.5
+```
+
+`src.server` has no import-time side effects: `get_app()` (below) is the lazy
+application factory used by uvicorn, and `.env` is read by the CLI entry point.
+
+```bash
+uvicorn src.server:get_app --factory --host 127.0.0.1 --port 8000
+```
+
+The CLI binds `127.0.0.1` by default so a laptop is not exposed by accident;
+pass `--host 0.0.0.0` (the Docker image does) when you need network access.
+
+## Before / after: noise distillation
+
+Conversation turns handed to `add_conversation`:
+
+```
+1. I use MySQL for all my side projects.
+2. ok, sounds good
+3. We migrated to Postgres last weekend.
+4. try again
+5. I prefer dark mode in all my editors.
+```
+
+Facts after extraction (turns 2 and 4 produce nothing):
+
+```
+- I use MySQL for all my side projects          (decision, 0.85)
+- We migrated to Postgres last weekend          (decision, 0.85)
+- I prefer dark mode in all my editors          (preference, 0.80)
+```
+
+What lands in memory after conflict resolution - `ADD`, `DELETE`, `ADD`:
+
+```
+- We migrated to Postgres last weekend          (the MySQL fact was deleted)
+- I prefer dark mode in all my editors
+```
+
+Searching later returns only the current state, not both databases and not the
+acknowledgements.
+
+## REST API
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `POST` | `/memories` | Add one atomic fact (optionally via the extraction gate) |
+| `POST` | `/memories/conversation` | Extract facts from turns and resolve them |
+| `GET` | `/memories/search?q=&limit=&min_similarity=` | Hybrid search with cutoff |
+| `GET` | `/memories?limit=&offset=` | List memories newest-first |
+| `GET` | `/memories/{id}` | Fetch one memory (superseded ids report their lineage) |
+| `GET` | `/memories/{id}/lineage` | Memories that `{id}` superseded |
+| `GET` | `/memories/export?namespace=` | Stream one namespace as JSONL (active + lineage) |
+| `POST` | `/memories/import?namespace=` | Import JSONL from `/memories/export` atomically |
+| `DELETE` | `/memories/{id}` | Delete one memory |
+| `POST` | `/mcp` | MCP Streamable HTTP transport (JSON-RPC 2.0) |
+| `GET` | `/healthz` | Health, extractor mode, FTS5 availability, total count |
+
+Every memory endpoint is scoped by `namespace` (default `"default"`): pass it
+as a query parameter on reads and as a JSON field on writes. A fact can only be
+read, updated or deleted from the namespace that owns it; a wrong namespace
+returns `404`.
+
+Interactive docs live at `/docs` (and `/openapi.json`). `POST /memories`,
+`POST /memories/conversation` and `GET /memories/{id}/lineage` carry worked
+examples in the schema, so Swagger shows realistic bodies, and a `422` names
+the offending field, its location and the rejected input.
+
+When a fact supersedes older ones, the old rows move to the `memory_lineage`
+table with `superseded_by` pointing at the replacement, and the replacement
+records `supersedes: [ids]` in its metadata. `POST /memories` returns
+`superseded_by`, and `GET /memories/{id}/lineage` lists what `{id}` replaced.
+
+Errors use one shape:
+
+```json
+{"error": {"code": "validation_error", "message": "request validation failed", "details": {"errors": []}}}
+```
+
+Every response carries an `X-Request-Id` header; logs are JSON lines with the
+same request id, propagated through a `contextvars.ContextVar` so concurrent
+requests never share one.
+
+### Auth and origin guard
+
+Two optional controls keep a shared or tunnelled instance safe:
+
+- **Bearer auth.** Set `UMEMB_API_KEY` and every route except `GET /healthz`
+  requires `Authorization: Bearer <key>` (compared with
+  `hmac.compare_digest`, so timing does not leak the prefix). Unset, the server
+  stays open for local development.
+- **Origin allow-list.** A request whose `Origin` header is present must match
+  `UMEMB_ALLOWED_ORIGINS` (comma-separated exact origins, default
+  `http://localhost:*`, `http://127.0.0.1:*`, `http://[::1]:*` on any port).
+  Anything else gets `403 origin_not_allowed`, which blocks DNS-rebinding
+  attacks on the `/mcp` endpoint. Clients that send no `Origin` header (curl,
+  MCP clients, server-to-server) are unaffected.
+
+### Backup and migration
+
+`GET /memories/export` streams newline-delimited JSON: one `{"type": "memory"}`
+record per active fact (with its id, embedding and timestamps) followed by
+`{"type": "lineage"}` records for superseded facts, so update history survives
+the trip. `POST /memories/import` takes that file, validates every line, and
+writes it in one transaction - a malformed line returns `400` with its line
+number and imports nothing. Re-importing into a namespace a row already lives in
+keeps its id, so replays stay idempotent. `?namespace=` retargets the whole file
+for a migration, and a row is never moved out of its original namespace: an id
+already used elsewhere in the database is imported under a fresh id, with
+`superseded_by` links inside the file remapped to match.
+
+```bash
+# back up one namespace
+curl -sN 'http://localhost:8000/memories/export?namespace=acme-api' > acme-api.jsonl
+
+# restore into a fresh database, or copy it into another namespace
+curl -s -X POST 'http://localhost:8000/memories/import' \
+  -H 'Content-Type: application/x-ndjson' --data-binary @acme-api.jsonl
+curl -s -X POST 'http://localhost:8000/memories/import?namespace=acme-api-v2' \
+  -H 'Content-Type: application/x-ndjson' --data-binary @acme-api.jsonl
+```
+
+```bash
+# add a fact to a namespace
+curl -s -X POST http://localhost:8000/memories \
+  -H 'Content-Type: application/json' \
+  -d '{"text": "User migrated the billing service to Postgres", "namespace": "acme-api", "metadata": {"source": "chat"}}'
+
+# distil a conversation (noise is dropped automatically)
+curl -s -X POST http://localhost:8000/memories/conversation \
+  -H 'Content-Type: application/json' \
+  -d '{"turns": ["I use MySQL for side projects.", "ok", "We migrated to Postgres last weekend."], "namespace": "acme-api"}'
+
+# selective search
+curl -s 'http://localhost:8000/memories/search?q=billing%20Postgres&limit=3&min_similarity=0.2&namespace=acme-api'
+
+# list and delete
+curl -s 'http://localhost:8000/memories?limit=10&namespace=acme-api'
+curl -s -X DELETE 'http://localhost:8000/memories/<id>?namespace=acme-api'
+```
+
+```bash
+python -m uvicorn src.server:get_app --factory --reload   # alternative dev runner
+```
+
+## MCP server
+
+The MCP tools are served over two transports from one handler: `--mcp` speaks
+stdio (newline-delimited JSON-RPC 2.0) with no extra SDK dependency, and a
+running REST server exposes the same tools at `POST /mcp` (MCP Streamable
+HTTP). Tools: `add_memory`, `add_conversation`, `search_memory`,
+`list_memories`, `delete_memory`; each accepts an optional `namespace`
+argument (default `"default"`), and both transports hit the same
+`UnifiedMemoryBot`, so a fact added over HTTP is visible to a stdio client
+immediately.
+
+### stdio
+
+Client configuration:
+
+```json
+{
+  "mcpServers": {
+    "memory": {
+      "command": "python",
+      "args": ["-m", "src.server", "--mcp"],
+      "cwd": "/path/to/unified-memory-bot",
+      "env": {"UMEMB_DB_PATH": "/path/to/memory.db"}
+    }
+  }
+}
+```
+
+Any MCP-capable agent can then call, for example,
+`search_memory({"query": "which database does the user use", "min_similarity": 0.2, "namespace": "acme-api"})`
+before answering.
+
+### Streamable HTTP (`POST /mcp`)
+
+Start the REST server and point a remote or networked client at
+`http://127.0.0.1:8000/mcp`. One JSON-RPC 2.0 message per `POST`:
+
+- requests (messages with an `id`) return `200 application/json` with a single
+  JSON-RPC response;
+- notifications (no `id`, e.g. `notifications/initialized`) return
+  `202 Accepted` with an empty body.
+
+```bash
+# handshake
+curl -s -X POST http://127.0.0.1:8000/mcp \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "curl", "version": "0"}}}'
+
+# notification -> 202 with an empty body
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8000/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc": "2.0", "method": "notifications/initialized"}'
+
+# call a tool
+curl -s -X POST http://127.0.0.1:8000/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "search_memory", "arguments": {"query": "which database do we use", "namespace": "acme-api"}}}'
+```
+
+A minimal Python client:
+
+```python
+import httpx
+
+# Add {"Authorization": "Bearer <UMEMB_API_KEY>"} when auth is enabled.
+client = httpx.Client(base_url="http://127.0.0.1:8000")
+
+tools = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()
+print([tool["name"] for tool in tools["result"]["tools"]])
+
+answer = client.post(
+    "/mcp",
+    json={
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "search_memory", "arguments": {"query": "database", "namespace": "acme-api"}},
+    },
+).json()
+print(answer["result"]["content"][0]["text"])
+```
+
+A browser-based MCP client must send an allowed `Origin` (see
+[Auth and origin guard](#auth-and-origin-guard)); non-browser clients omit the
+header and are unaffected. When `UMEMB_API_KEY` is set, add
+`Authorization: Bearer <key>` to every `/mcp` request.
+
+## Python usage
+
+```python
+from src import UnifiedMemoryBot
+
+bot = UnifiedMemoryBot(db_path="./memory.db")
+
+bot.add_conversation(
+    [
+        "I use MySQL for all my side projects.",
+        "ok",
+        "We migrated to Postgres last weekend.",
+    ],
+    namespace="acme-api",
+)
+
+hits = bot.search_memory("which database do we use", min_similarity=0.2, namespace="acme-api")
+print(bot.memory_context("which database do we use", namespace="acme-api"))
+```
+
+Lower-level parts are composable: `MemoryStore`, `FactExtractor`,
+`ConflictResolver` and `MemoryRetriever` can be constructed independently (the
+tests do exactly that). Every store, resolver and retriever method accepts a
+`namespace` argument with the same default.
+
+## Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `UMEMB_DB_PATH` | `~/.unified-memory-bot/memory.db` | SQLite file (`:memory:` supported) |
+| `UMEMB_EMBEDDING_PROVIDER` | `hashing` | `hashing` (offline), `fastembed` (optional local model) or `openai`-compatible API |
+| `UMEMB_EMBEDDING_DIM` | `256` | Embedding size for the hashing embedder (fastembed uses the model's size, 384) |
+| `FASTEMBED_MODEL` | `BAAI/bge-small-en-v1.5` | Local model for the `fastembed` backend |
+| `EMBEDDING_MODEL` / `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` | - | API embedder settings |
+| `UMEMB_EXTRACTOR` | `auto` | `auto`, `llm` or `mock` |
+| `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `LLM_MODEL` | - / OpenAI / `gpt-4o-mini` | Extraction model |
+| `UMEMB_MIN_SIMILARITY` | `0.0` | Default cosine cutoff for search |
+| `UMEMB_RECENCY_WEIGHT` | `0.25` | Strength of the recency boost |
+| `UMEMB_RECENCY_HALF_LIFE_DAYS` | `14` | Recency decay half-life |
+| `UMEMB_API_KEY` | unset | When set, require `Authorization: Bearer <key>` on every route except `GET /healthz` |
+| `UMEMB_ALLOWED_ORIGINS` | loopback hosts | Comma-separated allowed `Origin` values (DNS-rebinding guard) |
+| `HOST`, `PORT`, `LOG_LEVEL` | `127.0.0.1`, `8000`, `INFO` | REST server |
+
+Secrets come from the environment (or `.env`), never from source. `.env` is
+loaded by the CLI entry point (`python -m src.server`), never at import time.
+
+## Tests
+
+```bash
+python -m pytest -q
+```
+
+135 tests, no network required: store CRUD and persistence, FTS5 ranking with
+sanitized special-character queries (`ERR-404`, `C++`, `user:admin`),
+WAL/busy-timeout pragmas and legacy-schema migration, namespace isolation
+across add/search/list/delete, cross-namespace delete and supersede protection,
+abstention on unseen topics, scoped-fact coexistence (dev/prod, cloud/edge),
+`superseded_by` lineage, the extractor's LLM path (mocked HTTP) and offline
+gate, partial-batch handling, fallback on timeouts, all four resolver actions,
+retrieval cutoffs and recency weighting, request-id logging under concurrent
+async tasks, lazy import (no side effects), the optional fastembed backend
+(fake module), the REST contract (including error shapes and 422s), the MCP
+server (dispatch, a real subprocess handshake, and stdout containing only
+JSON-RPC lines), the MCP Streamable HTTP transport (200 for requests, 202 for
+notifications, 400 for bad bodies, 403 for foreign origins), bearer auth
+(401 without or with a wrong key, 200 with the right one, `/healthz` exempt),
+JSONL export/import round-trips that preserve lineage, import rollback on a
+malformed line, and a scripted 5-turn contradiction / noise-filtering
+evaluation.
+
+## Benchmark
+
+`scripts/benchmark.py` measures retrieval quality and latency with no API keys
+and no network: it seeds 1,050 synthetic memories across four namespaces in an
+in-memory SQLite database and scores three strategies on the same queries —
+vector-only search, a reference RRF fusion of the FTS5 and vector rankings, and
+the shipped `MemoryRetriever` from `src/retriever.py` (weighted semantic/keyword blend with
+BM25 + keyword-coverage fusion and recency weighting) driven exactly as the REST
+API and MCP tools drive it. All three share one abstention gate
+(`cosine >= 0.3`) and `limit = 5`.
+
+```bash
+python3 scripts/benchmark.py          # add --seed N to change the corpus
+```
+
+Output of the run on this machine:
+
+```
+Corpus: 1050 memories in 4 namespaces, 200 topics x 5 facts, 50 superseded facts. Embedder: HashingEmbedder(dim=256). Seed: 7. Seeding time: 0.44 s.
+Queries: 200 exact-token, 200 paraphrased, 50 knowledge-update, 20 unseen. Thresholds: cosine >= 0.3, RRF k = 60, limit = 5.
+
+| Metric | Vector-only | Reference RRF | Shipped Hybrid (MemoryRetriever) |
+| --- | --- | --- | --- |
+| Precision@5, exact technical tokens | 996/1000 = 0.996 | 1000/1000 = 1.0 | 1000/1000 = 1.0 |
+| Precision@5, paraphrased queries | 704/1000 = 0.704 | 704/1000 = 0.704 | 918/1000 = 0.918 |
+| Knowledge-update accuracy | 50/50 = 1.0 | 50/50 = 1.0 | 50/50 = 1.0 |
+| Abstention rate (unseen topics) | 20/20 = 1.0 | 20/20 = 1.0 | 20/20 = 1.0 |
+| p50 search latency (ms) | 0.29 | 0.70 | 1.22 |
+| p95 search latency (ms) | 0.41 | 1.03 | 1.72 |
+
+Latency samples per strategy: 1200 measured queries after a 20-query warm-up.
+```
+
+What it shows on this corpus: the keyword channel recovers every exact-token
+miss vector-only makes (0.996 → 1.000 under the shipped retriever). Knowledge
+updates and abstention are perfect for all three strategies. The shipped
+retriever also beats both baselines on paraphrases (0.918 vs 0.704), because its
+fusion adds a keyword-coverage signal next to BM25.
+
+Before vs. after this pass (same corpus, same seed, same evaluation logic):
+
+| | Before | After | Change |
+| --- | --- | --- | --- |
+| p50, shipped retriever | 7.35 ms | 1.22 ms | 6.0× faster |
+| p95, shipped retriever | 9.59 ms | 1.72 ms | 5.6× faster |
+| p50, vector-only | 6.71 ms | 0.29 ms | 23× faster |
+| Paraphrase P@5, shipped | 0.542 | 0.918 | +0.376 |
+| Paraphrase P@5, vector-only | 0.542 | 0.704 | +0.162 |
+| Exact-token P@5, shipped | 0.999 | 1.000 | +0.001 |
+| Knowledge update / abstention | 1.0 / 1.0 | 1.0 / 1.0 | unchanged |
+
+Two changes produce that: the store keeps a per-namespace L2-normalized
+`float32` matrix of the embeddings (built on first search, invalidated by every
+write), so a search is one matmul plus a fetch of the winning rows instead of a
+Python cosine over every row; and `HashingEmbedder` now mixes word unigrams,
+word bigrams and character 3/4-grams with damped term frequencies, which finds
+morphological variants ("sync" vs "syncs") without any model download.
+
+Performance budget for this corpus: p95 search under 3 ms and no quality
+regression on the four metrics above. Absolute timings move a few percent
+between runs and by machine; `python3 scripts/benchmark.py` prints all numbers
+above on any box, so compare ratios rather than absolute milliseconds.
+
+The `hashing` embedder is a lexical model: 0.918 paraphrase recall is its
+ceiling on this vocabulary, not the retriever's. Running with
+`UMEMB_EMBEDDING_PROVIDER=fastembed` indexes real sentence vectors, which is what
+recovers semantic recall on paraphrases that share no vocabulary at all; the
+keyword channels still help on identifiers either way. The RRF column is a
+reference fusion kept for comparison only — the shipped retriever uses a
+weighted blend, not RRF.
+
+## Docker
+
+```bash
+docker build -t unified-memory-bot .
+docker run -p 8000:8000 -v "$PWD/data:/data" unified-memory-bot
+docker run -p 9000:9000 -e PORT=9000 -v "$PWD/data:/data" unified-memory-bot   # custom port
+```
+
+The image runs as a non-root user, persists the database in `/data` and ships
+a health check against `/healthz`. `CMD` and `HEALTHCHECK` both read `$PORT`
+(default `8000`), so the container works on hosts that inject a port.
+
+## How decisions are made
+
+Resolver thresholds (`ResolutionConfig`):
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `top_k` | 4 | Similar memories compared per new fact |
+| `dedup_threshold` | 0.90 | Cosine at/above which a fact is a near-duplicate -> `SKIP` |
+| `update_threshold` | 0.55 | Cosine at/above which a non-contradicting fact refines a memory -> `UPDATE` |
+| `contradiction_similarity` | 0.60 | Similarity needed for a term conflict to count, when no replacement wording is used |
+| `skip_jaccard` | 0.75 | Token overlap that marks a fact as already covered |
+
+Contradiction detection uses mutually exclusive term groups (databases,
+languages, clouds, frontends, OSes, package managers, themes, ...). Different
+members of the same group conflict; a replacement phrase ("migrated from X to
+Y", "switched to", "instead of") lets the resolver act even when the wording
+is dissimilar. Unrelated services may still use different databases - without a
+replacement phrase and without high similarity, both facts are kept.
+
+Candidates are assembled from three signals - vector top-K, FTS5 keyword
+top-K, and every memory from a conflicting term group - and scoped facts are
+protected: when two facts name different environments (dev/prod/staging) or
+different edges of the system (cloud/edge/on-prem/browser/server/worker),
+they coexist as separate memories instead of overwriting each other. A genuine
+conflict supersedes the old row atomically: the new fact and the lineage entry
+are written in one transaction, the old row leaves active retrieval and its
+text is retained in `memory_lineage` with `superseded_by` set.
+
+Retrieval score:
+
+```
+semantic = max(cosine, 0)
+keyword  = 1 / (1 + max(bm25, 0))
+score    = (0.7 * semantic + 0.3 * keyword) * (1 + recency_weight * exp(-age_days / half_life_days))
+```
+
+Candidates below `min_similarity` or `min_score` are dropped before the context
+block is built. Writes are synchronous and single-row; there is no background
+queue because every operation is a local SQLite transaction.
+
+Storage and scale: databases open in WAL mode with a 5 s busy timeout, so
+concurrent readers do not block writers. Every read and write is filtered by
+namespace, indexes lead with `(namespace, updated_at DESC)`, and FTS5 queries
+are reduced to quoted alphanumeric tokens before they reach `MATCH` - a query
+like `C++` or `user:admin` can never raise a syntax error.
+
+## Project layout
+
+```
+src/
+  store.py       SQLite + FTS5 + vectors, namespaces, lineage, pluggable embedders
+  extractor.py   LLM fact-extraction gate with offline fallback
+  resolver.py    ADD / UPDATE / DELETE / SKIP conflict resolution
+  retriever.py   selective hybrid retrieval, cutoff, recency weighting
+  server.py      UnifiedMemoryBot, FastAPI REST API, MCP stdio + POST /mcp
+tests/
+  test_memory_eval.py   unit tests + 5-turn evaluation
+scripts/
+  benchmark.py   offline vector-only vs shipped hybrid retriever benchmark
+.github/workflows/ci.yml
+Dockerfile
+requirements.txt
+.env.example
+```
+
+## Limitations
+
+- The default `hashing` embedder is lexical (word, bigram and character 3/4-gram
+  features with feature hashing at 256 dimensions). It is deterministic and
+  dependency-free, good for duplicate and contradiction detection, but it still
+  caps paraphrased recall (0.918 P@5 shipped on the benchmark corpus) because
+  texts that share no vocabulary score near zero. Use
+  `UMEMB_EMBEDDING_PROVIDER=fastembed` (local BAAI/bge-small-en-v1.5, optional
+  package) or an embeddings API for semantic recall across unseen wording.
+- Vector search scans the stored rows of the selected namespace in Python.
+  That is fast for the tens of thousands of facts a personal memory layer
+  holds; a vector index (sqlite-vec, pgvector) is the next step at much larger
+  scale.
+- The heuristic fallback extractor is rule-based and deliberately conservative;
+  the LLM path is what understands nuanced phrasing.
+- Single-writer SQLite: WAL plus a busy timeout keeps readers and one writer
+  smooth on one machine or container volume, but this is not a multi-node
+  service.
+- Namespaces are an isolation boundary inside one database file, not an
+  authorization system: a valid bearer token can address any namespace. For
+  per-user isolation run one database (or instance) per tenant and set
+  `UMEMB_API_KEY` on shared instances.
