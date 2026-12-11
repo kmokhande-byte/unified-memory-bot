@@ -2122,7 +2122,7 @@ class TestFlagshipUiAndCli:
             db_path=str(tmp_path / "auth.db"),
             extractor=FactExtractor(mode="mock"),
         )
-        bot.add("User deploys services with Docker Compose.", namespace="ops")
+        bot.add_memory("User deploys services with Docker Compose.", namespace="ops")
         with TestClient(create_app(bot)) as client:
             assert client.get("/ui").status_code == 200
             assert client.get("/stats").status_code == 401
@@ -2146,7 +2146,7 @@ class TestFlagshipUiAndCli:
         monkeypatch.setenv("NO_COLOR", "1")
         db_path = str(tmp_path / "cli.db")
         bot = UnifiedMemoryBot(db_path=db_path, extractor=FactExtractor(mode="mock"))
-        added = bot.add("User prefers dark mode in the editor.", namespace="default")
+        added = bot.add_memory("User prefers dark mode in the editor.", namespace="default")
         memory_id = added["memory"]["id"]
 
         assert cli.main(["status", "--db", db_path]) == 0
