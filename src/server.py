@@ -93,7 +93,7 @@ __all__ = [
 logger = logging.getLogger("unified_memory")
 
 SERVER_NAME = "unified-memory-bot"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.1.0"
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
 #: Self-contained landing page (no CDN assets) served at ``GET /``.
