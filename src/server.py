@@ -75,6 +75,9 @@ from .store import (
     validate_namespace,
 )
 
+from .ui import render_ui_html
+
+
 __all__ = [
     "APISecurityMiddleware",
     "AddMemoryRequest",
@@ -94,7 +97,7 @@ __all__ = [
 logger = logging.getLogger("unified_memory")
 
 SERVER_NAME = "unified-memory-bot"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
 #: Self-contained landing page (no CDN assets) served at ``GET /``.
@@ -120,6 +123,7 @@ _LANDING_PAGE = """<!doctype html>
 <h1>unified-memory-bot</h1>
 <p class="muted">Selective vector + keyword memory for AI tools. Version {version}.</p>
 <ul>
+  <li><a href="/ui">Memory Explorer UI</a> (Search &amp; Lineage Inspector)</li>
   <li><a href="/docs">API docs</a> (Swagger UI)</li>
   <li><a href="/openapi.json">OpenAPI schema</a></li>
   <li><a href="/healthz">Health and stats</a></li>
@@ -685,7 +689,10 @@ class APISecurityMiddleware:
 
     @staticmethod
     def _auth_exempt(scope: Scope) -> bool:
-        return scope.get("path") == "/healthz" and scope.get("method", "").upper() == "GET"
+        return (
+            scope.get("path") in {"/healthz", "/ui", "/dashboard"}
+            and scope.get("method", "").upper() == "GET"
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -777,6 +784,14 @@ def create_app(bot: UnifiedMemoryBot | None = None) -> FastAPI:
         """Human-friendly landing page, so opening the service URL is useful."""
         return HTMLResponse(_LANDING_PAGE.format(version=SERVER_VERSION))
 
+    @application.get("/ui", include_in_schema=False, response_class=HTMLResponse)
+    @application.get(
+        "/dashboard", include_in_schema=False, response_class=HTMLResponse
+    )
+    def ui_explorer() -> HTMLResponse:
+        """Interactive Memory Explorer UI (search & lineage inspector)."""
+        return HTMLResponse(render_ui_html(SERVER_VERSION))
+
     @application.get("/healthz", tags=["system"])
     def healthz(memory: UnifiedMemoryBot = bot_dependency) -> dict[str, Any]:
         """Liveness/readiness probe with store stats (all namespaces)."""
@@ -787,6 +802,17 @@ def create_app(bot: UnifiedMemoryBot | None = None) -> FastAPI:
             "fts5": memory.store.fts_enabled,
             "memories": memory.store.count(),
         }
+
+    @application.get("/stats", tags=["system"])
+    def stats(
+        namespace: str | None = None,
+        memory: UnifiedMemoryBot = bot_dependency,
+    ) -> dict[str, Any]:
+        """Return store, lineage, namespace, and storage statistics."""
+        data = memory.store.stats(namespace=namespace)
+        data["version"] = SERVER_VERSION
+        data["extractor_mode"] = memory.extractor.resolved_mode
+        return data
 
     @application.post(
         "/mcp",
