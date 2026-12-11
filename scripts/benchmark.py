@@ -248,17 +248,7 @@ _RETRIEVERS: dict[int, MemoryRetriever] = {}
 
 def shipped_hybrid(store: MemoryStore, query: str, namespace: str) -> list[str]:
     """Run the shipped :class:`MemoryRetriever` exactly as the API/MCP tools do."""
-    retriever = _RETRIEVERS.get(id(store))
-    if retriever is None:
-        retriever = MemoryRetriever(
-            store,
-            RetrieverConfig(
-                limit=LIMIT,
-                candidate_k=CANDIDATE_POOL,
-                min_similarity=ABSTAIN_COSINE,
-            ),
-        )
-        _RETRIEVERS[id(store)] = retriever
+    retriever = shipped_retriever(store)
     return [hit.record.id for hit in retriever.search(query, namespace=namespace)]
 
 
@@ -309,6 +299,292 @@ def probe_startup(rounds: int = 3) -> dict[str, float]:
             for key in samples:
                 samples[key].append(payload[key])
     return {key: statistics.median(values) for key, values in samples.items()}
+
+
+# --------------------------------------------------------------------------
+# Scale benchmark: the same metrics at 1,050 and 10,000 memories.
+# --------------------------------------------------------------------------
+
+SCALE_SIZES = (1_050, 10_000)
+SCALE_SCORED_QUERIES = 150
+SCALE_RESOLVES = 40
+SCALE_BATCH_RECORDS = 500
+SCALE_UNSEEN = 20
+
+
+def _scale_phrase(index: int) -> str:
+    """A unique ``<adjective> <noun> <index>`` phrase for topic ``index``."""
+    adjective = ADJECTIVES[index % len(ADJECTIVES)]
+    noun = NOUNS[(index // len(ADJECTIVES)) % len(NOUNS)]
+    return f"{adjective} {noun} {index}"
+
+
+def build_scale_corpus(size: int) -> tuple[MemoryStore, list[dict[str, Any]], float]:
+    """A corpus of exactly ``size`` active memories, five facts per topic.
+
+    Returns the store, the topics (with phrase, tokens and ids) and the seed
+    time in seconds.
+    """
+    if size % FACTS_PER_TOPIC:
+        raise ValueError(f"scale size {size} is not a multiple of {FACTS_PER_TOPIC}")
+    topic_count = size // FACTS_PER_TOPIC
+    store = MemoryStore(":memory:", HashingEmbedder(dim=EMBEDDER_DIM))
+    topics: list[dict[str, Any]] = []
+    begin = time.perf_counter()
+    for index in range(topic_count):
+        phrase = _scale_phrase(index)
+        namespace = NAMESPACES[index % len(NAMESPACES)]
+        code = f"ERR-{index:05d}"
+        asset = f"NODE-{index:05d}"
+        ids: list[str] = []
+        for slot in range(FACTS_PER_TOPIC):
+            text = (
+                f"Run {slot + 1} of the {phrase} {VERBS[(index + slot) % len(VERBS)]} "
+                f"{DETAILS[(index * 3 + slot) % len(DETAILS)]} in "
+                f"{REGIONS[(index + slot) % len(REGIONS)]}; {code} on {asset}."
+            )
+            ids.append(store.add(text, namespace=namespace).id)
+        topics.append(
+            {
+                "index": index,
+                "phrase": phrase,
+                "code": code,
+                "asset": asset,
+                "namespace": namespace,
+                "ids": ids,
+            }
+        )
+    return store, topics, time.perf_counter() - begin
+
+
+def peak_memory_mib(size: int) -> float:
+    """Peak Python heap used while building and searching a ``size`` corpus."""
+    import tracemalloc
+
+    tracemalloc.start()
+    store, topics, _seconds = build_scale_corpus(size)
+    retriever = shipped_retriever(store)
+    for topic in topics[:20]:
+        retriever.search(f"{topic['code']} {topic['asset']}", namespace=topic["namespace"])
+    _current, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    store.close()
+    return peak / (1024 * 1024)
+
+
+def shipped_retriever(store: MemoryStore) -> MemoryRetriever:
+    """The shipped retriever with the benchmark's thresholds, per store."""
+    retriever = _RETRIEVERS.get(id(store))
+    if retriever is None:
+        retriever = MemoryRetriever(
+            store,
+            RetrieverConfig(
+                limit=LIMIT,
+                candidate_k=CANDIDATE_POOL,
+                min_similarity=ABSTAIN_COSINE,
+            ),
+        )
+        _RETRIEVERS[id(store)] = retriever
+    return retriever
+
+
+def _quantile(samples: list[float], fraction: float) -> float:
+    ordered = sorted(samples)
+    position = min(len(ordered) - 1, int(round(fraction * (len(ordered) - 1))))
+    return ordered[position]
+
+
+def scale_run(size: int) -> dict[str, Any]:
+    """Every scale metric for one corpus size, timed on the shipped code."""
+    metrics: dict[str, Any] = {"size": size}
+    store, topics, seed_seconds = build_scale_corpus(size)
+    metrics["single_add_facts_per_s"] = size / seed_seconds if seed_seconds else float("inf")
+    metrics["single_add_ms"] = seed_seconds / size * 1000.0
+
+    # Knowledge updates: a bounded slice of topics, stale MySQL -> current Postgres.
+    updated: list[dict[str, Any]] = []
+    for topic in topics[: min(len(topics), 50)]:
+        phrase, namespace = topic["phrase"], topic["namespace"]
+        stale = store.add(
+            f"The {phrase} sync job stores its results in MySQL.", namespace=namespace
+        )
+        current, superseded = store.replace(
+            [stale.id],
+            f"The {phrase} sync job stores its results in Postgres.",
+            namespace=namespace,
+            reason="migrated",
+        )
+        if superseded != [stale.id]:
+            raise AssertionError("replace did not supersede the stale fact")
+        updated.append(
+            {"phrase": phrase, "namespace": namespace, "stale_id": stale.id,
+             "current_id": current.id}
+        )
+
+    retriever = shipped_retriever(store)
+    scored = topics[:: max(1, len(topics) // SCALE_SCORED_QUERIES)][:SCALE_SCORED_QUERIES]
+    exact_queries = [
+        (f"{topic['code']} {topic['asset']}", topic["namespace"], set(topic["ids"]))
+        for topic in scored
+    ]
+    paraphrase_queries = [
+        (f"what broke the {topic['phrase']} sync last run", topic["namespace"], set(topic["ids"]))
+        for topic in scored
+    ]
+    update_queries = [
+        (f"which database does the {item['phrase']} sync job use", item["namespace"], item)
+        for item in updated
+    ]
+
+    def recall(queries: list[tuple[str, str, set[str]]]) -> tuple[int, int]:
+        hits = 0
+        for query, namespace, relevant in queries:
+            hits += len(relevant.intersection(shipped_hybrid(store, query, namespace)))
+        return hits, len(queries) * LIMIT
+
+    for query, namespace, _relevant in exact_queries[:10]:
+        retriever.search(query, namespace=namespace)
+
+    exact_hits, exact_total = recall(exact_queries)
+    paraphrase_hits, paraphrase_total = recall(paraphrase_queries)
+    update_correct = 0
+    for query, namespace, item in update_queries:
+        hits = shipped_hybrid(store, query, namespace)
+        if hits and hits[0] == item["current_id"] and item["stale_id"] not in hits:
+            update_correct += 1
+    abstentions = sum(
+        1 for query in UNSEEN_QUERIES[:SCALE_UNSEEN] if not shipped_hybrid(store, query, DEFAULT_NAMESPACE)
+    )
+    metrics["accuracy"] = {
+        "exact": (exact_hits, exact_total),
+        "paraphrase": (paraphrase_hits, paraphrase_total),
+        "update": (update_correct, len(update_queries)),
+        "abstention": (abstentions, min(len(UNSEEN_QUERIES), SCALE_UNSEEN)),
+    }
+
+    # Search latency: exact + paraphrase queries, two interleaved rounds.
+    timed = [(query, namespace) for query, namespace, _ in exact_queries]
+    timed += [(query, namespace) for query, namespace, _ in paraphrase_queries]
+    rounds: list[list[float]] = [[], []]
+    for round_index in range(2):
+        for query, namespace in timed:
+            begin = time.perf_counter()
+            shipped_hybrid(store, query, namespace)
+            rounds[round_index].append((time.perf_counter() - begin) * 1000.0)
+    # Round 1 is cold (first sight of every query), round 2 is warm (same
+    # queries again, which the query-embedding cache can serve). Reporting both
+    # keeps the cache visible instead of hiding it inside one blended median.
+    for label, samples in (("search_ms", rounds[0]), ("search_ms_warm", rounds[1])):
+        metrics[label] = (
+            _quantile(samples, 0.5), _quantile(samples, 0.95), _quantile(samples, 0.99)
+        )
+    metrics["search_samples"] = len(rounds[0])
+
+    # Conflict resolution against the populated namespaces.
+    resolver = ConflictResolver(store, ResolutionConfig())
+    resolve_samples: list[float] = []
+    for offset, topic in enumerate(topics[:SCALE_RESOLVES]):
+        fact = ExtractedFact(
+            text=f"The {topic['phrase']} alert threshold is {60 + offset} percent.",
+            category="fact",
+        )
+        begin = time.perf_counter()
+        resolver.resolve(fact, namespace=topic["namespace"])
+        resolve_samples.append((time.perf_counter() - begin) * 1000.0)
+    metrics["resolve_ms"] = (_quantile(resolve_samples, 0.5), _quantile(resolve_samples, 0.95),
+                             _quantile(resolve_samples, 0.99))
+
+    # Export / import round trip over the whole corpus.
+    namespaces = sorted({topic["namespace"] for topic in topics})
+    begin = time.perf_counter()
+    backup = [record for namespace in namespaces for record in store.export_records(namespace)]
+    metrics["export_ms"] = (time.perf_counter() - begin) * 1000.0
+    metrics["export_records"] = len(backup)
+
+    restored = MemoryStore(":memory:", HashingEmbedder(dim=EMBEDDER_DIM))
+    begin = time.perf_counter()
+    restored_counts = restored.import_records(backup)
+    import_seconds = time.perf_counter() - begin
+    metrics["import_ms"] = import_seconds * 1000.0
+    metrics["import_counts"] = restored_counts
+
+    # Batch add through the bulk path (no per-record round trips).
+    batch_store = MemoryStore(":memory:", HashingEmbedder(dim=EMBEDDER_DIM))
+    batch_records = backup[:SCALE_BATCH_RECORDS]
+    begin = time.perf_counter()
+    batch_store.import_records(batch_records)
+    batch_seconds = time.perf_counter() - begin
+    metrics["batch_add_facts_per_s"] = (
+        len(batch_records) / batch_seconds if batch_seconds else float("inf")
+    )
+    metrics["batch_add_ms"] = batch_seconds / len(batch_records) * 1000.0
+    batch_store.close()
+    restored.close()
+    store.close()
+    return metrics
+
+
+def scale_report() -> None:
+    """Print the speed/accuracy table for every configured corpus size."""
+    runs = [scale_run(size) for size in SCALE_SIZES]
+    peaks = {size: peak_memory_mib(size) for size in SCALE_SIZES}
+    print()
+    print("## Scale benchmark (same metrics at both corpus sizes)")
+    print()
+    header = " | ".join(f"{run['size']:,} memories" for run in runs)
+    print(f"| Metric | {header} |")
+    print("| --- |" + " --- |" * len(runs))
+    rows = (
+        ("Single `add()` throughput", lambda run: (
+            f"{run['single_add_facts_per_s']:.0f} facts/s "
+            f"({run['single_add_ms']:.2f} ms per fact)"
+        )),
+        ("Batch add (`import_records`) throughput", lambda run: (
+            f"{run['batch_add_facts_per_s']:.0f} facts/s "
+            f"({run['batch_add_ms']:.2f} ms per fact)"
+        )),
+        ("Conflict resolution p50 / p95 / p99 (ms)", lambda run: (
+            f"{run['resolve_ms'][0]:.2f} / {run['resolve_ms'][1]:.2f} / {run['resolve_ms'][2]:.2f}"
+        )),
+        ("Hybrid search p50 / p95 / p99 (ms), cold", lambda run: (
+            f"{run['search_ms'][0]:.2f} / {run['search_ms'][1]:.2f} / {run['search_ms'][2]:.2f}"
+        )),
+        ("Hybrid search p50 / p95 / p99 (ms), warm cache", lambda run: (
+            f"{run['search_ms_warm'][0]:.2f} / {run['search_ms_warm'][1]:.2f} / "
+            f"{run['search_ms_warm'][2]:.2f}"
+        )),
+        ("Export / import whole corpus (ms)", lambda run: (
+            f"{run['export_ms']:.0f} / {run['import_ms']:.0f} "
+            f"({run['export_records']} records)"
+        )),
+        ("Precision@5, exact technical tokens", lambda run: (
+            f"{run['accuracy']['exact'][0]}/{run['accuracy']['exact'][1]} = "
+            f"{run['accuracy']['exact'][0] / run['accuracy']['exact'][1]:.3f}"
+        )),
+        ("Precision@5, paraphrased queries", lambda run: (
+            f"{run['accuracy']['paraphrase'][0]}/{run['accuracy']['paraphrase'][1]} = "
+            f"{run['accuracy']['paraphrase'][0] / run['accuracy']['paraphrase'][1]:.3f}"
+        )),
+        ("Knowledge-update accuracy", lambda run: (
+            f"{run['accuracy']['update'][0]}/{run['accuracy']['update'][1]} = "
+            f"{run['accuracy']['update'][0] / run['accuracy']['update'][1]:.3f}"
+        )),
+        ("Abstention rate (unseen topics)", lambda run: (
+            f"{run['accuracy']['abstention'][0]}/{run['accuracy']['abstention'][1]} = "
+            f"{run['accuracy']['abstention'][0] / run['accuracy']['abstention'][1]:.3f}"
+        )),
+        ("Peak Python heap (build + search)", lambda run: f"{peaks[run['size']]:.1f} MiB"),
+    )
+    for label, render in rows:
+        cells = " | ".join(render(run) for run in runs)
+        print(f"| {label} | {cells} |")
+    print()
+    print(
+        "Accuracy queries per size: "
+        f"{min(SCALE_SCORED_QUERIES, SCALE_SIZES[-1] // FACTS_PER_TOPIC)} scored topics "
+        f"(exact and paraphrase) and the first 50 knowledge updates; "
+        f"search latency over {runs[0]['search_samples']} samples per size."
+    )
 
 
 def run(seed: int) -> int:
@@ -508,6 +784,13 @@ def run(seed: int) -> int:
         f"{restored_counts['lineage']} lineage records | {import_ms:.2f} ms |"
     )
 
+    # ------------------------------------------------------------------ scale
+    scale_report()
+
+    # ------------------------------------------------------------- scenarios
+    scenario_evals(store, topics)
+    embedder_comparison(seed)
+
     # ---------------------------------------------------------------- startup
     startup = probe_startup()
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -534,6 +817,144 @@ def run(seed: int) -> int:
     print(f"| Open an existing {len(backup) - len(updated)}-memory DB | {open_ms:.2f} ms |")
     print(f"| First keyword search after open | {first_search_ms:.2f} ms |")
     return 0
+
+
+# --------------------------------------------------------------------------
+# Scenario evals: harder retrieval-accuracy cases beyond topic recall.
+# --------------------------------------------------------------------------
+
+DISTRACTOR_TOPICS = 60
+
+
+def scenario_evals(store: MemoryStore, topics: list[dict[str, Any]]) -> None:
+    """Print accuracy for multi-hop, lineage-chain and distractor scenarios."""
+    shipped = shipped_hybrid
+    resolver = ConflictResolver(store, ResolutionConfig())
+
+    # 1. Multi-hop / composite recall: one query naming two topics; the
+    #    ground truth is the union of both topics' five memories.
+    multi_hop_total = 0
+    multi_hop_hits = 0
+    for index in range(0, min(40, len(topics) - 1), 2):
+        first, second = topics[index], topics[index + 1]
+        if first["namespace"] != second["namespace"]:
+            continue
+        relevant = set(first["ids"]) | set(second["ids"])
+        query = f"what changed for the {first['phrase']} and the {second['phrase']} jobs"
+        hits = shipped(store, query, first["namespace"])
+        multi_hop_hits += len(relevant.intersection(hits))
+        multi_hop_total += LIMIT
+    multi_hop = multi_hop_hits / multi_hop_total if multi_hop_total else float("nan")
+
+    # 2. Sequential lineage A -> B -> C: only the newest value may answer.
+    chain_correct = 0
+    chains = 0
+    for topic in topics[:30]:
+        phrase, namespace = topic["phrase"], topic["namespace"]
+        a = store.add(f"The {phrase} sync job stores its results in MySQL.", namespace=namespace)
+        b, _ = store.replace([a.id], f"The {phrase} sync job stores its results in Postgres.", namespace=namespace, reason="migrated")
+        c, _ = store.replace([b.id], f"The {phrase} sync job stores its results in DuckDB.", namespace=namespace, reason="migrated")
+        hits = shipped(store, f"which database does the {phrase} sync job use", namespace)
+        chains += 1
+        if hits and hits[0] == c.id and a.id not in hits and b.id not in hits:
+            chain_correct += 1
+    lineage = chain_correct / chains if chains else float("nan")
+
+    # 3. Adversarial near-miss distractors: a memory that shares every word
+    #    with the target except one detail (region/code). Recall must rank
+    #    the true fact first.
+    distractor_top1 = 0
+    for topic in topics[:DISTRACTOR_TOPICS]:
+        phrase, namespace = topic["phrase"], topic["namespace"]
+        true_text = f"The {phrase} sync job failed in {REGIONS[0]} with {topic['code']}."
+        near_miss = f"The {phrase} sync job failed in {REGIONS[1]} with {topic['code']}."
+        decoy = f"The {phrase} sync job failed in {REGIONS[2]} with {topic['asset']}."
+        record = store.add(true_text, namespace=namespace)
+        store.add(near_miss, namespace=namespace)
+        store.add(decoy, namespace=namespace)
+        hits = shipped(store, f"where did the {phrase} sync job fail in {REGIONS[0]}", namespace)
+        if hits and hits[0] == record.id:
+            distractor_top1 += 1
+    distractor = distractor_top1 / DISTRACTOR_TOPICS
+
+    # 4. Retractions: "no longer true" must leave zero active memories.
+    retraction_clean = 0
+    for topic in topics[60:90]:
+        phrase, namespace = topic["phrase"], topic["namespace"]
+        resolver.apply(ExtractedFact(text=f"The {phrase} sync job uses MySQL.", category="fact"), namespace=namespace)
+        resolution, _record = resolver.apply(
+            ExtractedFact(text=f"I no longer use MySQL for the {phrase} sync job.", category="fact"),
+            namespace=namespace,
+        )
+        active = [
+            text
+            for _mid, text in store.iter_memory_texts(namespace=namespace)
+            if "no longer" in text or "uses MySQL" in text
+        ]
+        if resolution.action.value == "DELETE" and not active:
+            retraction_clean += 1
+    retraction = retraction_clean / 30
+    print()
+    print("## Scenario accuracy (shipped retriever / resolver)")
+    print()
+    print("| Scenario | Score |")
+    print("| --- | --- |")
+    print(f"| Multi-hop composite recall (two topics per query) | {multi_hop:.3f} |")
+    print(f"| Lineage chain A->B->C answers newest only | {lineage:.3f} |")
+    print(f"| Near-miss distractors ranked below the true fact | {distractor:.3f} |")
+    print(f"| Retractions leave zero active memories | {retraction:.3f} |")
+
+
+FASTEMBED_MODEL = "BAAI/bge-small-en-v1.5"
+
+
+def embedder_comparison(seed: int) -> None:
+    """Compare HashingEmbedder vs fastembed on paraphrase recall (optional)."""
+    try:
+        from src.store import FastEmbedEmbedder
+
+        fast = FastEmbedEmbedder(FASTEMBED_MODEL)
+        fast.embed(["warm up"])  # force the model load before timing anything
+    except Exception:
+        print()
+        print("## Embedder comparison: skipped (fastembed not installed)")
+        print()
+        print("Install with `pip install fastembed` to compare BAAI/bge-small-en-v1.5.")
+        return
+
+    queries = (
+        ("how do I rotate the api credentials", "rotate the api credentials"),
+        ("what runs after each deploy", "deploy schedule"),
+        ("who owns the billing dashboard", "billing dashboard owner"),
+        ("why is the search index slow", "slow search index"),
+        ("where are gateway certificates kept", "gateway certificate storage"),
+        ("how to onboard a new partner", "partner onboarding"),
+        ("what handles telemetry bursts", "telemetry burst handling"),
+        ("which job seeds the snapshot", "snapshot seeding job"),
+    )
+
+    def recall(store: MemoryStore) -> float:
+        # Each policy text answers exactly one question; a query hits when
+        # the matching policy ranks first under this embedder.
+        texts = [f"Policy: the team documents how to {text}." for text, _q in queries]
+        for text in texts:
+            store.add(text)
+        hits = 0
+        for index, (_text, question) in enumerate(queries):
+            embedding = store.embedder.embed([question])[0]
+            results = store.vector_search(
+                query_embedding=embedding, limit=1, namespace=DEFAULT_NAMESPACE
+            )
+            if results and results[0][0].text == texts[index]:
+                hits += 1
+        return hits / len(queries)
+
+    hashing = MemoryStore(":memory:", HashingEmbedder(dim=256))
+    print()
+    print("## Embedder comparison (paraphrase hit rate, 8 queries)")
+    print()
+    print(f"| HashingEmbedder(dim=256) | {recall(hashing):.2f} |")
+    print(f"| fastembed {FASTEMBED_MODEL} | {recall(fast):.2f} |")
 
 
 def main(argv: list[str] | None = None) -> int:

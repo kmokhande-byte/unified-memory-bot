@@ -60,6 +60,7 @@ from fastapi import Path as ApiPath
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -93,7 +94,7 @@ __all__ = [
 logger = logging.getLogger("unified_memory")
 
 SERVER_NAME = "unified-memory-bot"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.1.0"
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
 #: Self-contained landing page (no CDN assets) served at ``GET /``.
@@ -819,7 +820,10 @@ def create_app(bot: UnifiedMemoryBot | None = None) -> FastAPI:
         if message.get("jsonrpc") != "2.0":
             return _jsonrpc_error(400, -32600, "jsonrpc must be '2.0'", message.get("id"))
 
-        payload = MCPServer(memory).handle(message)
+        # Tool calls hit SQLite and the embedder (pure CPU): run them on the
+        # threadpool so one slow tool call cannot stall the event loop and every
+        # other request, exactly like the sync endpoints already do.
+        payload = await run_in_threadpool(MCPServer(memory).handle, message)
         if payload is None:
             return Response(status_code=status.HTTP_202_ACCEPTED)
         return JSONResponse(payload, media_type="application/json")
@@ -969,7 +973,7 @@ def create_app(bot: UnifiedMemoryBot | None = None) -> FastAPI:
             records.append(item)
         if not records:
             raise ValueError("request body contains no JSONL records")
-        counts = memory.import_memories(records, namespace=namespace)
+        counts = await run_in_threadpool(memory.import_memories, records, namespace=namespace)
         return {"namespace": namespace, "records": len(records), **counts}
 
     @application.get("/memories/{memory_id}/lineage", response_model=LineageResponse, tags=["memory"])

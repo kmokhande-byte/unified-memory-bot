@@ -42,9 +42,11 @@ import threading
 import urllib.error
 import urllib.request
 import uuid
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import lru_cache
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, ClassVar, Protocol
@@ -182,6 +184,10 @@ def _deserialize_embedding(blob: bytes | str | memoryview) -> list[float]:
         # float32 elements, so the alignment rule comes from the element type
         # rather than from a size hard-coded here.
         raise ValueError(f"corrupt embedding blob: {exc}") from exc
+    if _np is not None and floats.itemsize == 4:
+        # Same bytes, same values: the C-level conversion is several times
+        # faster than a Python loop and this runs for every candidate row.
+        return _np.frombuffer(floats, dtype=_np.float32).tolist()
     return [float(x) for x in floats]
 
 
@@ -192,13 +198,19 @@ def _hash_index(key: str, dim: int) -> tuple[int, int]:
     return value % dim, 1 if (value >> 62) & 1 else -1
 
 
+@lru_cache(maxsize=8192)
+def _content_tokens(text: str) -> tuple[str, ...]:
+    return tuple(token for token in _TOKEN_RE.findall(text.lower()) if token not in _STOPWORDS)
+
+
 def content_tokens(text: str) -> list[str]:
     """Topical tokens of ``text`` (lowercased, stopwords removed).
 
     Shared by the embedder and the retriever's keyword-coverage signal so both
-    agree on which terms carry meaning.
+    agree on which terms carry meaning. Tokenization is memoized (the result is
+    a fresh list, so callers may mutate it freely).
     """
-    return [token for token in _TOKEN_RE.findall(text.lower()) if token not in _STOPWORDS]
+    return list(_content_tokens(text))
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -274,8 +286,7 @@ def _hash_features(text: str) -> list[tuple[float, str]]:
     paraphrase recall, because it flattens the very word evidence that makes
     the right fact win.
     """
-    tokens = _TOKEN_RE.findall(text.lower())
-    content = [token for token in tokens if token not in _STOPWORDS]
+    content = _content_tokens(text)
     feats: list[tuple[float, str]] = []
 
     word_counts: dict[str, int] = {}
@@ -467,6 +478,60 @@ CREATE INDEX IF NOT EXISTS idx_lineage_namespace
 """
 
 
+class _VectorIndex:
+    """Mutable per-namespace matrix of L2-normalized embeddings.
+
+    Rows are appended in place (amortized ``O(dim)`` per write, capacity
+    doubles) instead of invalidating the cache on every insert, so a conflict
+    check *after* an add costs a dot product rather than a rebuild of the whole
+    namespace. Deletes, updates, supersedes and imports still invalidate: those
+    are rarer than inserts and must never leave a stale row behind.
+
+    With NumPy the matrix is a preallocated ``float32`` buffer read by one
+    matvec; without it, ``(vector, norm)`` pairs feed the pure-Python scorer.
+    """
+
+    __slots__ = ("dim", "ids", "_lock", "_buf", "_size", "_prepared")
+
+    def __init__(self, dim: int, pure: bool = False) -> None:
+        self.dim = dim
+        self.ids: list[str] = []
+        self._lock = threading.Lock()
+        self._prepared: list[tuple[list[float], float]] | None = [] if pure else None
+        self._buf: Any = None if pure else _np.empty((64, max(dim, 1)), dtype=_np.float32)
+        self._size = 0
+
+    def append(self, memory_id: str, vector: Sequence[float]) -> None:
+        """Append one row; silently skips a vector of the wrong dimension."""
+        if len(vector) != self.dim:
+            return
+        with self._lock:
+            if self._prepared is not None:
+                norm = math.sqrt(sum(float(x) * float(x) for x in vector))
+                self._prepared.append(([float(x) for x in vector], norm or 1.0))
+            else:
+                if self._size == self._buf.shape[0]:
+                    grown = _np.empty((self._buf.shape[0] * 2, self.dim), dtype=_np.float32)
+                    grown[: self._size] = self._buf[: self._size]
+                    self._buf = grown
+                row = _np.asarray(vector, dtype=_np.float32)
+                norm = float(_np.linalg.norm(row))
+                self._buf[self._size] = row / norm if norm else row
+                self._size += 1
+            self.ids.append(memory_id)
+
+    def snapshot(self) -> tuple[list[str], Any]:
+        """Consistent ``(ids, matrix)`` pair for one search."""
+        with self._lock:
+            if self._prepared is not None:
+                return list(self.ids), list(self._prepared)
+            return list(self.ids), self._buf[: self._size]
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self.ids)
+
+
 class MemoryStore:
     """SQLite-backed memory store with FTS5 keyword and vector search.
 
@@ -491,12 +556,25 @@ class MemoryStore:
         self._conn.execute("PRAGMA busy_timeout = 5000")
         if self.db_path != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL")
-        # Per-namespace vector cache: namespace -> (ids, L2-normalized float32 matrix).
-        self._vector_cache: dict[str, tuple[list[str], Any]] = {}
+        # Read-mostly tuning, safe with WAL: NORMAL fsyncs at checkpoint rather
+        # than on every commit, the page cache holds ~64 MB, temp b-trees stay
+        # in RAM and the database is memory-mapped for full scans.
+        self._conn.execute("PRAGMA synchronous = NORMAL")
+        self._conn.execute("PRAGMA cache_size = -64000")
+        self._conn.execute("PRAGMA temp_store = MEMORY")
+        if self.db_path != ":memory:":
+            self._conn.execute("PRAGMA mmap_size = 268435456")
+        # Per-namespace vector index: namespace -> _VectorIndex (ids + matrix).
+        self._vector_cache: dict[str, _VectorIndex] = {}
         self._vector_cache_lock = threading.Lock()
         # Bumped on every invalidation, so a snapshot built concurrently with a
         # write is never adopted as if it included that write.
         self._vector_generation: dict[str, int] = {}
+        # Query embeddings memoized per store: repeated or near-repeat queries
+        # (the same question from several agents) skip the embedder entirely.
+        self._query_cache: OrderedDict[str, list[float]] = OrderedDict()
+        self._query_cache_lock = threading.Lock()
+        self._query_cache_size = 256
         self.fts_enabled = self._init_schema()
 
     # ------------------------------------------------------------------ schema
@@ -509,9 +587,16 @@ class MemoryStore:
                 self._conn.execute(
                     "ALTER TABLE memories ADD COLUMN namespace TEXT NOT NULL DEFAULT 'default'"
                 )
+            # Covering indexes for the two ordered, namespace-scoped reads
+            # (list / export by updated_at, listing by created_at): the id tail
+            # lets SQLite answer the order without touching the table.
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_namespace_updated"
-                " ON memories (namespace, updated_at DESC)"
+                " ON memories (namespace, updated_at DESC, id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_namespace_created"
+                " ON memories (namespace, created_at, id)"
             )
             try:
                 self._conn.execute(
@@ -532,9 +617,11 @@ class MemoryStore:
     def invalidate_vector_cache(self, namespace: str | None = None) -> None:
         """Drop the cached embedding matrix (one namespace, or all of them).
 
-        Called by every write path (add, update, delete, supersede,
-        import_records) so a search never ranks against a stale matrix. Safe
-        to call from any thread and from inside a write transaction.
+        Called by writes that *remove or rewrite* rows (update, delete,
+        supersede, import_records): those are rare enough that a rebuild is
+        cheaper than patching, and must never leave a stale row behind. Plain
+        insertions append to the live index instead (see :meth:`_note_vector`).
+        Safe to call from any thread and from inside a write transaction.
         """
         with self._vector_cache_lock:
             if namespace is None:
@@ -545,26 +632,62 @@ class MemoryStore:
                 self._vector_cache.pop(namespace, None)
                 self._vector_generation[namespace] = self._vector_generation.get(namespace, 0) + 1
 
-    def _vector_matrix(self, namespace: str) -> tuple[list[str], Any]:
-        """Cached ``(ids, normalized float32 matrix)`` for ``namespace``.
+    def _note_vector(
+        self, namespace: str, memory_id: str, embedding: Sequence[float]
+    ) -> None:
+        """Make a freshly inserted row visible to an already-built vector index.
 
-        Built lazily on first search and reused until a write invalidates it.
-        Without numpy the second element is a list of ``(unit vector, norm)``
-        pairs and the pure-Python scorer is used instead.
+        Appending is ``O(dim)``; dropping the cache instead would make every
+        add followed by a conflict check cost a full rebuild of the namespace.
+        The generation still bumps so a build racing with this insert is not
+        adopted.
+        """
+        with self._vector_cache_lock:
+            index = self._vector_cache.get(namespace)
+            self._vector_generation[namespace] = self._vector_generation.get(namespace, 0) + 1
+        if index is not None:
+            index.append(memory_id, embedding)
+
+    def embed_query(self, text: str) -> list[float]:
+        """Embed query text, memoizing the most recent distinct queries.
+
+        Query text repeats often (the same question from several agents, the
+        same tool call retried), and embedding through a network provider is
+        the slowest thing on the read path. The returned list is shared: treat
+        it as read-only. Write-path texts are embedded directly and never
+        enter this cache, so an insert cannot evict a hot query.
+        """
+        with self._query_cache_lock:
+            cached = self._query_cache.get(text)
+            if cached is not None:
+                self._query_cache.move_to_end(text)
+                return cached
+        vector = self.embedder.embed([text])[0]
+        with self._query_cache_lock:
+            self._query_cache[text] = vector
+            while len(self._query_cache) > self._query_cache_size:
+                self._query_cache.popitem(last=False)
+        return vector
+
+    def _vector_matrix(self, namespace: str) -> tuple[list[str], Any]:
+        """``(ids, normalized matrix)`` snapshot for ``namespace``.
+
+        Built lazily on first search, then kept up to date by appends (writes
+        that remove or rewrite rows invalidate it). Without numpy the matrix is
+        a list of ``(unit vector, norm)`` pairs for the pure-Python scorer.
         """
         with self._vector_cache_lock:
             cached = self._vector_cache.get(namespace)
             generation = self._vector_generation.get(namespace, 0)
         if cached is not None:
-            return cached
+            return cached.snapshot()
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id, embedding FROM memories WHERE namespace = ? ORDER BY rowid",
                 (namespace,),
             ).fetchall()
         dim = self.embedder.dim
-        ids: list[str] = []
-        vectors: list[list[float]] = []
+        index = _VectorIndex(dim, pure=_np is None)
         for row in rows:
             blob = row["embedding"]
             if blob is None:
@@ -573,33 +696,18 @@ class MemoryStore:
                 vector = _deserialize_embedding(blob)
             except (ValueError, TypeError):
                 continue
-            if len(vector) != dim:
-                continue
-            ids.append(row["id"])
-            vectors.append(vector)
-        if _np is not None and vectors:
-            matrix = _np.asarray(vectors, dtype=_np.float32)
-            norms = _np.linalg.norm(matrix, axis=1)
-            norms[norms == 0.0] = 1.0
-            matrix /= norms[:, None]
-            built: tuple[list[str], Any] = (ids, matrix)
-        else:
-            prepared: list[tuple[list[float], float]] = []
-            for vector in vectors:
-                norm = math.sqrt(sum(x * x for x in vector))
-                prepared.append((vector, norm if norm else 1.0))
-            built = (ids, prepared)
+            index.append(row["id"], vector)
         with self._vector_cache_lock:
-            # Only adopt the snapshot if no write invalidated the namespace while
-            # we were building it; otherwise leave the cache cold and let the
-            # next search rebuild against the current rows.
+            # Only adopt the index if no write touched the namespace while we
+            # were building it; otherwise leave the cache cold and let the next
+            # search rebuild against the current rows.
             if self._vector_generation.get(namespace, 0) == generation:
-                self._vector_cache[namespace] = built
-                return built
+                self._vector_cache[namespace] = index
+                return index.snapshot()
             existing = self._vector_cache.get(namespace)
             if existing is not None:
-                return existing
-        return built
+                return existing.snapshot()
+        return index.snapshot()
 
     def _fetch_records_by_ids(
         self, ids: Sequence[str], namespace: str
@@ -661,8 +769,8 @@ class MemoryStore:
                 now,
             ),
         )
-        self._index_fts(record_id, text)
-        self.invalidate_vector_cache(namespace)
+        self._fts_insert(record_id, text)
+        self._note_vector(namespace, record_id, embedding)
         return MemoryRecord(
             id=record_id,
             text=text,
@@ -1047,7 +1155,7 @@ class MemoryStore:
         if query_embedding is None:
             if not query_text:
                 return []
-            query_embedding = self.embedder.embed([query_text])[0]
+            query_embedding = self.embed_query(query_text)
         limit = max(1, limit)
         ids, matrix = self._vector_matrix(namespace)
         if not ids:
@@ -1127,6 +1235,53 @@ class MemoryStore:
             score = 1.0 / (1.0 + max(float(row["rank_value"]), 0.0))
             results.append((self._row_to_record(row), score))
         return results
+
+    def memory_ids_with_any_term(
+        self,
+        terms: Sequence[str],
+        namespace: str = DEFAULT_NAMESPACE,
+    ) -> list[str]:
+        """Ids of memories whose text mentions any of ``terms``.
+
+        A candidate prefilter for conflict resolution: a fact can only
+        contradict a memory that mentions an alternative term of the same
+        conflict group, so FTS5 names those rows instead of the resolver
+        scanning the whole namespace. Matching is token-level (a superset for
+        multi-word terms such as ``sql server``); the caller still verifies
+        every candidate with the authoritative conflict check.
+        """
+        namespace = validate_namespace(namespace)
+        expressions = [sanitize_fts_query(term) for term in terms]
+        expressions = [expression for expression in expressions if expression]
+        if not expressions:
+            return []
+        if not self.fts_enabled:
+            return self._ids_containing(terms, namespace)
+        match = " OR ".join(f"({expression})" for expression in expressions)
+        try:
+            with self._lock:
+                # No LIMIT: a truncated candidate list could hide a real
+                # conflict, and a conflict is an accuracy decision, not a
+                # ranking one. The result set is only the rows naming an
+                # alternative option, which is what the old scan paid for too.
+                rows = self._conn.execute(
+                    "SELECT m.id FROM memories_fts"
+                    " JOIN memories m ON m.id = memories_fts.memory_id"
+                    " WHERE memories_fts MATCH ? AND m.namespace = ?",
+                    (match, namespace),
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return self._ids_containing(terms, namespace)
+        return [row["id"] for row in rows]
+
+    def _ids_containing(self, terms: Sequence[str], namespace: str) -> list[str]:
+        clauses = " OR ".join("instr(lower(text), ?) > 0" for _ in terms)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id FROM memories WHERE namespace = ? AND ({clauses})",
+                (namespace, *[term.lower() for term in terms]),
+            ).fetchall()
+        return [row["id"] for row in rows]
 
     def _keyword_search_like(
         self,
@@ -1218,6 +1373,17 @@ class MemoryStore:
         with self._lock, self._conn:
             plan: list[dict[str, Any]] = []
             id_map: dict[tuple[str, str], str] = {}
+            # One batched lookup for every id in the batch instead of a SELECT
+            # per record (an import of 10k rows otherwise costs 10k round trips).
+            taken = self._namespaces_for_locked(
+                [
+                    value
+                    for item in records
+                    if isinstance(item, dict)
+                    for value in (item.get("id") or item.get("memory_id"),)
+                    if isinstance(value, str) and value
+                ]
+            )
             for offset, item in enumerate(records):
                 line_no = start_line + offset
                 if not isinstance(item, dict):
@@ -1239,11 +1405,12 @@ class MemoryStore:
                     raise TypeError(f"line {line_no}: 'metadata' must be an object")
                 key = (record_id, row_namespace)
                 if key not in id_map:
-                    existing_namespace = self._id_namespace_locked(record_id)
+                    existing_namespace = taken.get(record_id)
                     if existing_namespace is None or existing_namespace == row_namespace:
                         id_map[key] = record_id
                     else:
-                        id_map[key] = self._fresh_id_locked()
+                        id_map[key] = self._fresh_id_locked(taken)
+                        taken[id_map[key]] = row_namespace
                 plan.append(
                     {
                         "kind": kind,
@@ -1256,6 +1423,9 @@ class MemoryStore:
                     }
                 )
 
+            memory_rows: list[tuple[Any, ...]] = []
+            lineage_rows: list[tuple[Any, ...]] = []
+            fts_rows: list[tuple[str, str]] = []
             for entry in plan:
                 item = entry["item"]
                 final_id = entry["final_id"]
@@ -1264,29 +1434,32 @@ class MemoryStore:
                 metadata = entry["metadata"]
                 if entry["kind"] == "memory":
                     embedding = item.get("embedding")
-                    if (
-                        not isinstance(embedding, list)
-                        or len(embedding) != dimension
-                        or not all(isinstance(value, int | float) for value in embedding)
-                    ):
+                    blob: bytes | None = None
+                    if isinstance(embedding, list) and len(embedding) == dimension:
+                        try:
+                            # Serializing is also the validation: a non-numeric
+                            # element or a bad shape raises here.
+                            blob = _serialize_embedding(embedding)
+                        except (TypeError, ValueError):
+                            blob = None
+                    if blob is None:
                         embedding = self.embedder.embed([text])[0]
+                        blob = _serialize_embedding(embedding)
                     created_at = str(item.get("created_at") or utc_now_iso())
                     updated_at = str(item.get("updated_at") or created_at)
-                    self._conn.execute(
-                        "INSERT OR REPLACE INTO memories"
-                        " (id, namespace, text, embedding, metadata, created_at, updated_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    memory_rows.append(
                         (
                             final_id,
                             row_namespace,
                             text,
-                            _serialize_embedding(embedding),
+                            blob,
                             json.dumps(metadata, sort_keys=True),
                             created_at,
                             updated_at,
-                        ),
+                        )
                     )
-                    self._index_fts(final_id, text)
+                    if self.fts_enabled:
+                        fts_rows.append((final_id, text))
                     counts["memories"] += 1
                 else:
                     superseded_by = item.get("superseded_by")
@@ -1295,10 +1468,7 @@ class MemoryStore:
                             f"line {entry['line_no']}: lineage 'superseded_by' is required"
                         )
                     superseded_by = id_map.get((superseded_by, row_namespace), superseded_by)
-                    self._conn.execute(
-                        "INSERT OR REPLACE INTO memory_lineage"
-                        " (memory_id, namespace, text, metadata, created_at, superseded_by,"
-                        " superseded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    lineage_rows.append(
                         (
                             final_id,
                             row_namespace,
@@ -1307,9 +1477,33 @@ class MemoryStore:
                             str(item.get("created_at") or utc_now_iso()),
                             superseded_by,
                             str(item.get("superseded_at") or utc_now_iso()),
-                        ),
+                        )
                     )
                     counts["lineage"] += 1
+
+            # Bulk writes: one statement each, batched by the driver.
+            if memory_rows:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO memories"
+                    " (id, namespace, text, embedding, metadata, created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    memory_rows,
+                )
+            if fts_rows:
+                self._conn.executemany(
+                    "DELETE FROM memories_fts WHERE memory_id = ?",
+                    [(memory_id,) for memory_id, _text in fts_rows],
+                )
+                self._conn.executemany(
+                    "INSERT INTO memories_fts (memory_id, text) VALUES (?, ?)", fts_rows
+                )
+            if lineage_rows:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO memory_lineage"
+                    " (memory_id, namespace, text, metadata, created_at, superseded_by,"
+                    " superseded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    lineage_rows,
+                )
         self.invalidate_vector_cache()
         return counts
 
@@ -1322,14 +1516,50 @@ class MemoryStore:
         ).fetchone()
         return row["namespace"] if row else None
 
-    def _fresh_id_locked(self) -> str:
+    def _namespaces_for_locked(self, ids: Sequence[str]) -> dict[str, str]:
+        """Map every known id in ``ids`` to its namespace, in batched queries."""
+        known: dict[str, str] = {}
+        unique = list(dict.fromkeys(ids))
+        for start in range(0, len(unique), 500):
+            chunk = unique[start : start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            for row in self._conn.execute(
+                f"SELECT id, namespace FROM memories WHERE id IN ({placeholders})", chunk
+            ):
+                known[row["id"]] = row["namespace"]
+            for row in self._conn.execute(
+                "SELECT memory_id AS id, namespace FROM memory_lineage"
+                f" WHERE memory_id IN ({placeholders})",
+                chunk,
+            ):
+                known.setdefault(row["id"], row["namespace"])
+        return known
+
+    def _fresh_id_locked(self, taken: dict[str, str] | None = None) -> str:
         """Unused memory id, for imports whose id is taken by another namespace."""
         while True:
             candidate = uuid.uuid4().hex[:16]
-            if self._id_namespace_locked(candidate) is None:
+            if taken is not None:
+                if candidate not in taken:
+                    return candidate
+            elif self._id_namespace_locked(candidate) is None:
                 return candidate
 
     # ---------------------------------------------------------------- internal
+    def _fts_insert(self, memory_id: str, text: str) -> None:
+        """Index a brand-new row.
+
+        ``memory_id`` is UNINDEXED in FTS5, so the delete-with-update path
+        (:meth:`_index_fts`) scans every FTS row first. A fresh insert has
+        nothing to delete, and skipping that scan is what keeps single-row
+        ``add()`` flat as the corpus grows.
+        """
+        if not self.fts_enabled:
+            return
+        self._conn.execute(
+            "INSERT INTO memories_fts (memory_id, text) VALUES (?, ?)", (memory_id, text)
+        )
+
     def _index_fts(self, memory_id: str, text: str) -> None:
         if not self.fts_enabled:
             return

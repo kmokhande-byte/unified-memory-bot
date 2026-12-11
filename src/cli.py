@@ -35,6 +35,7 @@ _COMMANDS = (
     "import",
     "health",
     "version",
+    "setup",
 )
 
 
@@ -237,6 +238,71 @@ def _cmd_version(_args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------- setup
+_STDIO_CONFIG = {
+    "mcpServers": {
+        "unified-memory-bot": {
+            "command": "umemb",
+            "args": ["mcp"],
+            "env": {"UMEMB_DB_PATH": "~/.unified-memory-bot/memory.db"},
+        }
+    }
+}
+
+_HTTP_CONFIG = {
+    "mcpServers": {
+        "unified-memory-bot": {"url": "http://127.0.0.1:8000/mcp", "transport": "http"}
+    }
+}
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    """Print ready-to-paste MCP client configuration blocks."""
+    base = {
+        "claude": _claude_config,
+        "cursor": _cursor_config,
+        "generic": _generic_config,
+    }[args.client]
+    base()
+    return 0
+
+
+def _claude_config() -> None:
+    print("Claude Desktop - paste into the file below (merge with existing keys):")
+    print("  macOS: ~/Library/Application Support/Claude/claude_desktop_config.json")
+    print("  Windows: %APPDATA%\\Claude\\claude_desktop_config.json")
+    print()
+    print(json.dumps(_STDIO_CONFIG, indent=2))
+    print()
+    print("Prefer HTTP? Start `umemb serve --port 8000` and use the /mcp block from")
+    print("`umemb setup --client generic` instead.")
+
+
+def _cursor_config() -> None:
+    print("Cursor - Project: .cursor/mcp.json  |  Global: ~/.cursor/mcp.json")
+    print()
+    print(json.dumps(_STDIO_CONFIG, indent=2))
+    print()
+    print("Or, with the server already running (`umemb serve --port 8000`):")
+    print()
+    print(json.dumps(_HTTP_CONFIG, indent=2))
+
+
+def _generic_config() -> None:
+    print("Any MCP client (stdio): launch `umemb mcp` as a subprocess and speak")
+    print("JSON-RPC 2.0 over stdin/stdout. Config shape:")
+    print()
+    print(json.dumps(_STDIO_CONFIG, indent=2))
+    print()
+    print("Any MCP client (Streamable HTTP): point the client at the running")
+    print("server's /mcp endpoint:")
+    print()
+    print(json.dumps(_HTTP_CONFIG, indent=2))
+    print()
+    print("With an API key enabled (UMEMB_API_KEY set on the server), send it as a")
+    print("bearer token: 'Authorization: Bearer <UMEMB_API_KEY>'.")
+
+
 # ------------------------------------------------------------------------ parser
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -320,6 +386,18 @@ def _build_parser() -> argparse.ArgumentParser:
 
     version = sub.add_parser("version", help="Print the version")
     version.set_defaults(func=_cmd_version)
+
+    setup = sub.add_parser(
+        "setup",
+        help="Print ready-to-paste MCP config for Claude Desktop, Cursor or any MCP client",
+    )
+    setup.add_argument(
+        "--client",
+        choices=("claude", "cursor", "generic"),
+        default="generic",
+        help="Which client's config block to print (default: generic)",
+    )
+    setup.set_defaults(func=_cmd_setup)
     return parser
 
 

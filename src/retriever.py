@@ -144,23 +144,22 @@ class MemoryRetriever:
         now = now or datetime.now(UTC)
         candidate_k = max(self.config.candidate_k, limit)
 
-        query_embedding = self.store.embedder.embed([query])[0]
-        semantic_hits = {
-            record.id: similarity
-            for record, similarity in self.store.vector_search(
-                query_embedding=query_embedding, limit=candidate_k, namespace=namespace
-            )
-        }
-        keyword_hits = {
-            record.id: score
-            for record, score in self.store.keyword_search(
-                query, limit=candidate_k, namespace=namespace
-            )
-        }
-
-        merged = self.store.get_many(
-            list(set(semantic_hits) | set(keyword_hits)), namespace=namespace
-        )
+        query_embedding = self.store.embed_query(query)
+        # Both searches already return fully materialized records, so the blend
+        # uses them directly instead of re-reading every candidate by id.
+        merged: dict[str, MemoryRecord] = {}
+        semantic_hits: dict[str, float] = {}
+        for record, similarity in self.store.vector_search(
+            query_embedding=query_embedding, limit=candidate_k, namespace=namespace
+        ):
+            merged[record.id] = record
+            semantic_hits[record.id] = similarity
+        keyword_hits: dict[str, float] = {}
+        for record, score in self.store.keyword_search(
+            query, limit=candidate_k, namespace=namespace
+        ):
+            merged.setdefault(record.id, record)
+            keyword_hits[record.id] = score
         query_terms = set(content_tokens(query))
 
         results: list[RetrievedMemory] = []

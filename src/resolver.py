@@ -55,6 +55,8 @@ __all__ = [
     "ResolutionConfig",
     "find_conflict_group",
     "has_replacement_marker",
+    "is_retraction",
+    "merge_attributes",
     "token_jaccard",
 ]
 
@@ -86,7 +88,20 @@ CONFLICT_GROUPS: dict[str, tuple[str, ...]] = {
 }
 
 #: Phrasings that imply the old thing was replaced.
-_REPLACEMENT_MARKERS = ("migrat", "switch", "moved to", "moving to", "went with", "settled on", "instead of", "no longer")
+_REPLACEMENT_MARKERS = ("migrat", "switch", "moved to", "moving to", "went with", "settled on", "instead of")
+
+#: Retraction patterns: the fact states that something stopped being true or
+#: was cancelled. The mentioned item must be *removed or superseded*, never
+#: stored as a new active fact (an "I no longer use MongoDB" memory is stale
+#: the moment it is written).
+_RETRACTION_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern) for pattern in (
+        r"\bno longer\b",
+        r"\b(?:don'?t|do not|stopped|no more)\b.*\b(?:use|using|used)\b",
+        r"\bnot\b.*\banymore\b",
+        r"\b(?:cancel(?:l)?(?:ed)?|discontinued?|decommission(?:ed)?|retir(?:e|ed|ing)|removed?|uninstalled?|dropped?)\b",
+    )
+)
 
 #: Mutually exclusive *deployment scopes*. Two facts that live in different
 #: scopes (dev vs prod, cloud vs edge, staging vs production) are about
@@ -222,10 +237,164 @@ def find_conflict_group(old_text: str, new_text: str) -> str | None:
     return None
 
 
+def conflicting_option_terms(text: str) -> list[str]:
+    """Terms of each conflict group ``text`` commits to, minus its own terms.
+
+    A stored memory can only contradict ``text`` when it mentions one of these
+    alternatives: the conflict check needs both texts to pick *different*
+    options of the same group. This turns "scan every memory" into an indexed
+    lookup, and returns nothing at all for the common case (a text that names
+    no conflict group can never contradict anything in that group).
+    """
+    _, committed = _conflict_signature(text)
+    terms: list[str] = []
+    for group, chosen in zip(_CONFLICT_ORDER, committed, strict=True):
+        if chosen:
+            terms.extend(term for term in CONFLICT_GROUPS[group] if term not in chosen)
+    return terms
+
+
 def has_replacement_marker(text: str) -> bool:
     """True when the text states that something was replaced."""
     lowered = text.lower()
     return any(marker in lowered for marker in _REPLACEMENT_MARKERS)
+
+
+#: Word characters for identifier extraction (keeps case: camelCase names).
+_WORD_RE = re.compile(r"[A-Za-z0-9_.\-/]+")
+
+
+def _identifiers_differ(text_a: str, text_b: str) -> bool:
+    """True when the two texts contain differing code-like identifiers.
+
+    Tokens that mix letters with digits or internal capitals/underscores
+    (``v2.3``, ``ERR-0412``, ``user_id_42``, ``getUserId``) act as entity
+    keys: two facts that mention different such tokens are about different
+    things even when every other word matches.
+    """
+    id_a = {token for token in _WORD_RE.findall(text_a or "") if _looks_like_identifier(token)}
+    id_b = {token for token in _WORD_RE.findall(text_b or "") if _looks_like_identifier(token)}
+    if not id_a or not id_b:
+        return False
+    return id_a != id_b
+
+
+def _looks_like_identifier(token: str) -> bool:
+    letters = sum(ch.isalpha() for ch in token)
+    digits = sum(ch.isdigit() for ch in token)
+    if digits and (letters or "." in token or "-" in token):
+        return True
+    # Mixed-case names (getUserId, userId) act as identifiers; ALL-CAPS
+    # acronyms (AWS, API) and plain words do not.
+    if letters > 0 and "_" in token:
+        return True
+    has_upper = any(ch.isupper() for ch in token[1:])
+    has_lower = any(ch.islower() for ch in token)
+    return letters > 0 and has_upper and has_lower
+
+
+#: Common words that often start a sentence; never treated as entity names.
+_STOPWORD_CAPS = frozenset(
+    "the a an this that these those it its i we you they he she my our your their in on at for with of to and but if when while please could would should do does did is are was were be been have has had not no yes ok okay sure thanks hello hey hi also now then there here what which who how why".split()
+)
+
+
+def _proper_names(text: str) -> set[str]:
+    """Capitalized tokens that are not sentence starters or known stopwords.
+
+    "Alice prefers Vim" -> {"Alice", "Vim"}; used to keep facts about
+    *different entities* ("Bob prefers Vim") from overwriting each other.
+    """
+    names: set[str] = set()
+    for sentence in re.split(r"[.!?\n]", text or ""):
+        for index, token in enumerate(_WORD_RE.findall(sentence)):
+            if index > 0 and token[:1].isupper() and token[1:].islower() and token.lower() not in _STOPWORD_CAPS:
+                names.add(token)
+    return names
+
+
+def _entities_differ(text_a: str, text_b: str) -> bool:
+    """True when the two texts have different sentence-initial subjects.
+
+    "Alice prefers Vim" vs "Bob prefers Vim": both mention Vim, but the
+    *subjects* differ, so the facts are about different entities. Only the
+    leading proper noun is compared - shared objects must not fuse entities.
+    """
+    subjects_a, subjects_b = _subject_names(text_a), _subject_names(text_b)
+    if not subjects_a or not subjects_b:
+        return False
+    return subjects_a.isdisjoint(subjects_b)
+
+
+def _subject_names(text: str) -> set[str]:
+    """Sentence-initial proper nouns of ``text`` (the fact's subject)."""
+    subjects: set[str] = set()
+    for sentence in re.split(r"[.!?\n]", text or ""):
+        tokens = _WORD_RE.findall(sentence)
+        if not tokens:
+            continue
+        token = tokens[0]
+        if (
+            token[:1].isupper()
+            and token[1:].islower()
+            and token.lower() not in _STOPWORD_CAPS
+        ):
+            subjects.add(token.lower())
+    return subjects
+
+
+def _subject_differs(text_a: str, text_b: str) -> bool:
+    """Different entity OR different code-like identifier -> separate facts."""
+    return _identifiers_differ(text_a, text_b) or _entities_differ(text_a, text_b)
+
+
+def is_retraction(text: str) -> bool:
+    """True when the fact retracts or cancels something previously true.
+
+    Examples: "I no longer use MongoDB", "Cancel the Monday deploy",
+    "We discontinued the legacy API". A retraction must never be stored as a
+    new *active* fact - the item it mentions should be superseded or deleted
+    instead, otherwise the store keeps both the stale fact and its negation.
+    """
+    lowered = (text or "").lower()
+    return any(pattern.search(lowered) for pattern in _RETRACTION_PATTERNS)
+
+
+#: Attributes that hang off the same entity without competing: updating one
+#: must not erase the others ("Alice moved to Paris" should keep "likes tea").
+_ATTRIBUTE_MARKERS = (
+    "prefers", "likes", "loves", "hates", "enjoys", "uses", "favorite",
+    "favourite", "role", "works as", "timezone", "speaks",
+)
+
+
+def _attribute_topics(text: str) -> frozenset[str]:
+    """Content tokens of the *attribute predicates* in ``text`` (may be empty)."""
+    lowered = (text or "").lower()
+    topics: set[str] = set()
+    for marker in _ATTRIBUTE_MARKERS:
+        index = lowered.find(marker)
+        if index == -1:
+            continue
+        tail = lowered[index + len(marker):]
+        topics.update(_WORD_RE.findall(tail))
+    return frozenset(topics)
+
+
+def merge_attributes(old_text: str, new_text: str) -> bool:
+    """True when ``new_text`` and ``old_text`` touch different attributes.
+
+    Used to protect unrelated attributes of the same entity: if the old fact
+    says "Alice likes tea" and the new one says "Alice lives in Paris", the
+    new fact refines *location* only, so the resolver updates in place rather
+    than discarding the preference - and an UPDATE merges texts instead of
+    replacing them.
+    """
+    old_topics = _attribute_topics(old_text)
+    new_topics = _attribute_topics(new_text)
+    if not old_topics or not new_topics:
+        return False
+    return old_topics.isdisjoint(new_topics)
 
 
 def scopes_differ(text_a: str, text_b: str) -> bool:
@@ -256,6 +425,7 @@ class Resolution:
     candidates: list[tuple[MemoryRecord, float]] = field(default_factory=list)
     namespace: str = DEFAULT_NAMESPACE
     superseded_by: str | None = None
+    retraction: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -319,16 +489,20 @@ class ConflictResolver:
             fact.text, limit=self.config.top_k, namespace=namespace
         ):
             add(record)
-        # Scan every text (not just the newest 1000) for contradicting options.
-        # Only ids that actually conflict are materialized, so this stays cheap
-        # even in large namespaces.
+        # Contradicting options, found through the FTS index rather than a scan
+        # of the whole namespace: only memories that mention an alternative
+        # term of a group the fact commits to can conflict (same rule the scan
+        # applied), and each candidate is still confirmed by the authoritative
+        # check below before it is used.
         conflict_ids = [
             memory_id
-            for memory_id, text in self.store.iter_memory_texts(namespace=namespace)
-            if memory_id not in pairs and find_conflict_group(text, fact.text) is not None
+            for memory_id in self.store.memory_ids_with_any_term(
+                conflicting_option_terms(fact.text), namespace=namespace
+            )
+            if memory_id not in pairs
         ]
         for memory_id, record in self.store.get_many(conflict_ids, namespace=namespace).items():
-            if record.id not in pairs:
+            if record.id not in pairs and find_conflict_group(record.text, fact.text) is not None:
                 add(record)
 
         return sorted(pairs.values(), key=lambda pair: pair[1], reverse=True)
@@ -365,25 +539,55 @@ class ConflictResolver:
         #    when the wording differs so much that cosine similarity is low;
         #    otherwise the memories must be clearly about the same thing.
         replacement = has_replacement_marker(fact.text)
+        retraction = is_retraction(fact.text)
         contradictions: list[tuple[MemoryRecord, float]] = []
         for record, similarity in compatible:
             if duplicate is not None and record.id == duplicate.id:
                 continue
-            if similarity < self.config.contradiction_similarity and not replacement:
+            # A retraction acts on the item it names even when cosine
+            # similarity is low ("Cancel the deploy at noon" vs "Deploy at
+            # noon is scheduled") - the marker alone is the signal.
+            if similarity < self.config.contradiction_similarity and not (replacement or retraction):
                 continue
-            if find_conflict_group(record.text, fact.text) is None:
+            if retraction:
+                # A retraction only removes memories about the *same item*;
+                # require a shared conflict term or a shared topical token
+                # ("no longer use MongoDB" must not delete unrelated facts).
+                shares_topic = find_conflict_group(record.text, fact.text) is not None
+                if not shares_topic:
+                    item_tokens = set(_WORD_RE.findall(fact.text.lower()))
+                    record_tokens = set(_WORD_RE.findall(record.text.lower()))
+                    item_tokens -= {"no", "longer", "not", "anymore", "cancel", "cancelled", "stop", "stopped", "using", "use", "used", "don", "the", "i", "we"}
+                    if not (item_tokens & record_tokens):
+                        continue
+            elif replacement:
+                # "I switched my database to Postgres" replaces any prior
+                # statement about the same topic: linked either by a shared
+                # conflict group (MySQL vs Postgres) or by shared topical
+                # tokens once the old option is gone from the wording.
+                old_tokens = set(_WORD_RE.findall(record.text.lower()))
+                new_tokens = set(_WORD_RE.findall(fact.text.lower()))
+                if find_conflict_group(record.text, fact.text) is None and not (old_tokens & new_tokens):
+                    continue
+            elif find_conflict_group(record.text, fact.text) is None:
                 continue
             contradictions.append((record, similarity))
         if contradictions:
             removed = [record.id for record, _ in contradictions]
             primary_id = duplicate.id if duplicate is not None else contradictions[0][0].id
+            reason = (
+                "retraction: existing memory contradicts a 'no longer true' statement"
+                if retraction
+                else f"contradicts {len(removed)} existing memory(ies); new fact supersedes them"
+            )
             return Resolution(
                 Action.DELETE,
                 fact,
-                f"contradicts {len(removed)} existing memory(ies); new fact supersedes them",
+                reason,
                 primary_id,
                 removed_ids=removed,
                 candidates=candidates,
+                retraction=retraction,
             )
 
         # 3. Exact duplicate -> nothing to write.
@@ -396,6 +600,17 @@ class ConflictResolver:
         if compatible:
             best, similarity = compatible[0]
             if similarity >= self.config.dedup_threshold:
+                # Identifiers are identity: "ticket ERR-0412" and "ERR-0413",
+                # "v2.3" and "v2.4" name different things even when the rest
+                # of the sentence is identical. Never merge when a code-like
+                # token differs (case-sensitive: camelCase/snake_case names).
+                if _subject_differs(best.text, fact.text):
+                    return Resolution(
+                        Action.ADD,
+                        fact,
+                        "differs only by an identifier; storing as a separate memory",
+                        candidates=candidates,
+                    )
                 return Resolution(
                     Action.SKIP,
                     fact,
@@ -415,11 +630,31 @@ class ConflictResolver:
         for record, similarity in compatible:
             if similarity < self.config.update_threshold:
                 continue
+            # Different subject (person, ticket id, version): refine paths
+            # below would overwrite one entity with another.
+            if _subject_differs(record.text, fact.text):
+                return Resolution(
+                    Action.ADD,
+                    fact,
+                    "names a different subject than a similar memory; storing separately",
+                    candidates=candidates,
+                )
             if token_jaccard(record.text, fact.text) >= self.config.skip_jaccard:
                 return Resolution(
                     Action.SKIP,
                     fact,
                     f"existing memory already covers this fact (similarity {similarity:.2f})",
+                    record.id,
+                    candidates=candidates,
+                )
+            # Same entity, different attribute ("Alice lives in Paris" vs
+            # "Alice likes tea"): update in place, and `apply` merges the
+            # texts so the old attribute is not wiped.
+            if merge_attributes(record.text, fact.text):
+                return Resolution(
+                    Action.UPDATE,
+                    fact,
+                    f"adds a new attribute of the same entity (similarity {similarity:.2f}); merging texts",
                     record.id,
                     candidates=candidates,
                 )
@@ -465,8 +700,15 @@ class ConflictResolver:
             existing = self.store.get(resolution.memory_id, namespace=namespace)
             merged = dict(existing.metadata) if existing else {}
             merged.update(metadata)
+            # When the new fact adds a *different attribute* of the same
+            # entity, keep the old text too, or the update would erase it
+            # ("Alice lives in Paris" must not delete "likes tea").
+            if existing is not None and merge_attributes(existing.text, fact.text):
+                new_text = f"{existing.text.rstrip('.')}. {fact.text}"
+            else:
+                new_text = fact.text
             record = self.store.update(
-                resolution.memory_id, text=fact.text, metadata=merged, namespace=namespace
+                resolution.memory_id, text=new_text, metadata=merged, namespace=namespace
             )
             resolution.result_id = record.id if record else None
             return resolution, record
@@ -491,18 +733,25 @@ class ConflictResolver:
                         reason=resolution.reason,
                     )
             if record is None:
-                # Atomic add + supersede: the new fact and its lineage land
-                # together, so no failure can leave a gap between them.
-                record, superseded = self.store.replace(
-                    resolution.removed_ids,
-                    fact.text,
-                    metadata,
-                    namespace=namespace,
-                    reason=resolution.reason,
-                )
+                if resolution.retraction and not has_replacement_marker(fact.text):
+                    # A pure retraction ("I no longer use MongoDB") is not a
+                    # fact worth keeping: log the stale memories in lineage
+                    # and leave nothing active rather than storing a negation.
+                    record = None
+                    superseded = self._retract_only(resolution, namespace)
+                else:
+                    # Atomic add + supersede: the new fact and its lineage land
+                    # together, so no failure can leave a gap between them.
+                    record, superseded = self.store.replace(
+                        resolution.removed_ids,
+                        fact.text,
+                        metadata,
+                        namespace=namespace,
+                        reason=resolution.reason,
+                    )
             resolution.removed_ids = superseded
-            resolution.superseded_by = record.id
-            resolution.result_id = record.id
+            resolution.superseded_by = record.id if record else None
+            resolution.result_id = record.id if record else None
             return resolution, record
 
         # SKIP: nothing to write, return the memory it duplicates.
@@ -513,6 +762,15 @@ class ConflictResolver:
         )
         resolution.result_id = resolution.memory_id
         return resolution, existing
+
+    def _retract_only(self, resolution: Resolution, namespace: str) -> list[str]:
+        """Remove retracted memories, keeping lineage with no replacement."""
+        return self.store.supersede(
+            resolution.removed_ids,
+            "",
+            namespace=namespace,
+            reason=f"retracted: {resolution.reason}",
+        )
 
     def _clean_metadata(self, metadata: dict[str, Any] | None) -> dict[str, Any]:
         if not metadata:
