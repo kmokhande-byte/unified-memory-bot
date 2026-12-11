@@ -25,6 +25,9 @@ data/
 *.sqlite3
 *.log
 
+# Generated reports and check artifacts
+reports/
+
 # Editors / OS
 .idea/
 .vscode/

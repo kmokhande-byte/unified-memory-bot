@@ -23,11 +23,13 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
+from src import __version__, cli
 from src.extractor import ExtractedFact, FactExtractor, HeuristicExtractor, LLMExtractor
 from src.resolver import (
     Action,
@@ -42,6 +44,7 @@ from src.server import (
     MCPServer,
     RequestIdFilter,
     UnifiedMemoryBot,
+    _body_limit,
     _request_id_var,
     create_app,
 )
@@ -1800,3 +1803,131 @@ class TestVectorMatrixCache:
         assert [record.id for record, _ in with_numpy] == [record.id for record, _ in without_numpy]
         for (_, left), (_, right) in zip(with_numpy, without_numpy, strict=True):
             assert left == pytest.approx(right, abs=1e-4)
+
+
+# ------------------------------------------------------------------ usability
+class TestUsabilitySurface:
+    """Landing page, error envelopes, body caps and the zero-config CLI."""
+
+    @pytest.fixture()
+    def ui_client(self, bot: UnifiedMemoryBot) -> Iterator[TestClient]:
+        with TestClient(create_app(bot)) as test_client:
+            yield test_client
+
+    def test_landing_page_is_self_contained(self, ui_client: TestClient) -> None:
+        response = ui_client.get("/")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        body = response.text
+        assert __version__ in body
+        assert "/docs" in body
+        # A CDN-hosted script or font would render blank behind a firewall.
+        assert "https://" not in body
+        assert "<script src=" not in body
+
+    def test_unhandled_error_is_json_and_carries_the_request_id(
+        self, bot: UnifiedMemoryBot
+    ) -> None:
+        application = create_app(bot)
+
+        @application.get("/_probe/boom")
+        def boom() -> None:
+            raise RuntimeError("kaboom-secret-detail")
+
+        with TestClient(application, raise_server_exceptions=False) as client:
+            response = client.get("/_probe/boom", headers={"x-request-id": "trace-123"})
+        assert response.status_code == 500
+        payload = response.json()
+        assert payload["error"]["code"] == "internal_error"
+        assert payload["error"]["details"]["request_id"] == "trace-123"
+        assert response.headers["x-request-id"] == "trace-123"
+        assert "kaboom-secret-detail" not in response.text
+
+    def test_oversized_body_is_413_json(
+        self, ui_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("UMEMB_MAX_IMPORT_BODY_BYTES", "1024")
+        body = '{"memories": ["' + "x" * 4096 + '"]}'
+        response = ui_client.post(
+            "/memories/import",
+            content=body,
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code == 413
+        assert response.json()["error"]["code"] == "payload_too_large"
+
+    def test_bad_body_limit_env_fails_loudly(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("UMEMB_MAX_IMPORT_BODY_BYTES", "0")
+        with pytest.raises(ValueError, match="greater than zero"):
+            _ = _body_limit("UMEMB_MAX_IMPORT_BODY_BYTES", 1024)
+
+    def test_legacy_null_embedding_heals_on_update(
+        self, store: MemoryStore
+    ) -> None:
+        record = store.add("Legacy row without an embedding vector.")
+        with store._lock:
+            store._conn.execute(
+                "UPDATE memories SET embedding = NULL WHERE id = ?", (record.id,)
+            )
+            store._conn.commit()
+        store.invalidate_vector_cache()
+        # A NULL vector must not break search for the other rows...
+        store.add("Fresh row with a proper embedding vector.")
+        hits = store.vector_search(query_text="embedding vector", limit=5)
+        assert all(hitted.id != record.id for hitted, _ in hits)
+        # ...and updating the legacy row re-embeds it.
+        updated = store.update(record.id, text="Legacy row now has an embedding.")
+        assert updated is not None
+        assert updated.embedding
+        query = store.embedder.embed(["legacy row embedding"])[0]
+        refreshed = store.vector_search(query_embedding=query, limit=5)
+        assert refreshed and refreshed[0][0].id == record.id
+
+    def test_cli_roundtrip(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        db = str(tmp_path / "cli.db")
+        text = "User deploys the billing api on Fly.io in the eu-central region."
+
+        assert cli.main(["add", text, "--db", db, "--json"]) == 0
+        added = json.loads(capsys.readouterr().out)
+        memory_id = added["memory"]["id"]
+
+        assert cli.main(["search", "Fly.io billing", "--db", db, "--json"]) == 0
+        hits = json.loads(capsys.readouterr().out)
+        assert hits and hits[0]["id"] == memory_id
+
+        assert cli.main(["list", "--db", db, "--json"]) == 0
+        assert [row["id"] for row in json.loads(capsys.readouterr().out)] == [memory_id]
+
+        assert cli.main(["get", memory_id, "--db", db]) == 0
+        assert json.loads(capsys.readouterr().out)["text"] == text
+
+        backup = tmp_path / "backup.jsonl"
+        assert cli.main(["export", "--out", str(backup), "--db", db]) == 0
+        record = json.loads(backup.read_text(encoding="utf-8").strip())
+        assert record["id"] == memory_id
+
+        assert cli.main(["delete", memory_id, "--db", db]) == 0
+        capsys.readouterr()
+        assert cli.main(["get", memory_id, "--db", db]) == 1
+        assert "not found" in capsys.readouterr().err
+
+        assert cli.main(["version"]) == 0
+        assert __version__ in capsys.readouterr().out
+
+    def test_cli_health_and_import_roundtrip(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        source = str(tmp_path / "source.db")
+        target = str(tmp_path / "target.db")
+        assert cli.main(["add", "User keeps backups in object storage.", "--db", source]) == 0
+        capsys.readouterr()
+        backup = tmp_path / "export.jsonl"
+        assert cli.main(["export", "--out", str(backup), "--db", source]) == 0
+
+        assert cli.main(["import", str(backup), "--db", target]) == 0
+        assert "Imported 1 memories" in capsys.readouterr().out
+        assert cli.main(["list", "--db", target, "--json"]) == 0
+        assert "object storage" in capsys.readouterr().out
+
+        assert cli.main(["health", "--db", target]) == 0
+        assert json.loads(capsys.readouterr().out)["memories"] >= 1

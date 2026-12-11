@@ -63,23 +63,52 @@ query -> vector top-K + FTS5 top-K -> weighted merge -> similarity cutoff
 
 ## Quickstart
 
-```bash
-python -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
-
-cp .env.example .env            # optional; sensible defaults work with no keys
-python -m src.server            # REST API on http://127.0.0.1:8000
-python -m src.server --mcp      # MCP stdio server instead
-```
-
-Install the project instead to get the `umemb` entry point:
+Two commands, no configuration, no API keys:
 
 ```bash
 pip install -e .                # add extras: .[test], .[embeddings]
-umemb                           # same as: python -m src.server
-umemb --mcp                     # same as: python -m src.server --mcp
-umemb --help                    # every flag
+umemb add "User prefers dark mode editors"
+umemb search "which editor theme"
 ```
+
+`umemb` creates `~/.unified-memory-bot/memory.db` on first use. To run the
+service instead:
+
+```bash
+umemb                           # REST API on http://127.0.0.1:8000 (open it for a landing page)
+umemb serve --host 0.0.0.0      # bind all interfaces (Docker does this)
+umemb mcp                       # MCP stdio server for Claude Desktop, Cursor, etc.
+```
+
+Without the package install, the same code runs as modules:
+
+```bash
+python -m src.cli add "User prefers dark mode editors"
+python -m src.cli search "which editor theme"
+python -m src.server            # REST API
+python -m src.server --mcp      # MCP stdio server
+```
+
+There is nothing to configure: with no `OPENAI_API_KEY` the extractor runs its
+deterministic offline heuristic gate and embeddings use a local feature-hashing
+model. Add `OPENAI_API_KEY` to switch the extractor to the LLM path (it falls
+back to the heuristic gate if a call fails).
+
+### Command line
+
+```
+umemb add TEXT [-n NAMESPACE] [--metadata KEY=VALUE ...] [--json]
+umemb search QUERY [-n NAMESPACE] [-k 5] [--min-similarity 0.2] [--json]
+umemb list [-n NAMESPACE] [-l 20] [--offset 0] [--json]
+umemb get ID | umemb delete ID
+umemb export -n NAMESPACE [-o backup.jsonl] [--no-embeddings]
+umemb import backup.jsonl [-n NEW_NAMESPACE]     # '-' reads stdin
+umemb health [--url http://127.0.0.1:8000]       # local stats or a remote probe
+umemb version
+```
+
+`--json` on `add`, `search` and `list` prints machine-readable output for
+scripts. Every command accepts `--db PATH` to point at a specific SQLite file.
 
 With no `OPENAI_API_KEY`, the extractor runs its deterministic offline
 heuristic gate and embeddings use a local feature-hashing model, so the whole
@@ -148,6 +177,7 @@ acknowledgements.
 | `DELETE` | `/memories/{id}` | Delete one memory |
 | `POST` | `/mcp` | MCP Streamable HTTP transport (JSON-RPC 2.0) |
 | `GET` | `/healthz` | Health, extractor mode, FTS5 availability, total count |
+| `GET` | `/` | Self-contained landing page (docs, health, MCP snippet) |
 
 Every memory endpoint is scoped by `namespace` (default `"default"`): pass it
 as a query parameter on reads and as a JSON field on writes. A fact can only be
@@ -364,6 +394,8 @@ tests do exactly that). Every store, resolver and retriever method accepts a
 | `UMEMB_RECENCY_HALF_LIFE_DAYS` | `14` | Recency decay half-life |
 | `UMEMB_API_KEY` | unset | When set, require `Authorization: Bearer <key>` on every route except `GET /healthz` |
 | `UMEMB_ALLOWED_ORIGINS` | loopback hosts | Comma-separated allowed `Origin` values (DNS-rebinding guard) |
+| `UMEMB_MAX_MCP_BODY_BYTES` | `1048576` | Largest accepted `POST /mcp` body (answered with JSON-RPC 413) |
+| `UMEMB_MAX_IMPORT_BODY_BYTES` | `67108864` | Largest accepted `POST /memories/import` backup (413 beyond it) |
 | `HOST`, `PORT`, `LOG_LEVEL` | `127.0.0.1`, `8000`, `INFO` | REST server |
 
 Secrets come from the environment (or `.env`), never from source. `.env` is
@@ -411,7 +443,7 @@ python3 scripts/benchmark.py          # add --seed N to change the corpus
 Output of the run on this machine:
 
 ```
-Corpus: 1050 memories in 4 namespaces, 200 topics x 5 facts, 50 superseded facts. Embedder: HashingEmbedder(dim=256). Seed: 7. Seeding time: 0.44 s.
+Corpus: 1050 memories in 4 namespaces, 200 topics x 5 facts, 50 superseded facts. Embedder: HashingEmbedder(dim=256). Seed: 7. Seeding time: 0.53 s.
 Queries: 200 exact-token, 200 paraphrased, 50 knowledge-update, 20 unseen. Thresholds: cosine >= 0.3, RRF k = 60, limit = 5.
 
 | Metric | Vector-only | Reference RRF | Shipped Hybrid (MemoryRetriever) |
@@ -420,11 +452,37 @@ Queries: 200 exact-token, 200 paraphrased, 50 knowledge-update, 20 unseen. Thres
 | Precision@5, paraphrased queries | 704/1000 = 0.704 | 704/1000 = 0.704 | 918/1000 = 0.918 |
 | Knowledge-update accuracy | 50/50 = 1.0 | 50/50 = 1.0 | 50/50 = 1.0 |
 | Abstention rate (unseen topics) | 20/20 = 1.0 | 20/20 = 1.0 | 20/20 = 1.0 |
-| p50 search latency (ms) | 0.29 | 0.70 | 1.22 |
-| p95 search latency (ms) | 0.41 | 1.03 | 1.72 |
+| p50 search latency (ms) | 0.28 | 0.68 | 1.15 |
+| p95 search latency (ms) | 0.40 | 0.99 | 1.65 |
 
 Latency samples per strategy: 1200 measured queries after a 20-query warm-up.
+
+## Write path (same corpus)
+
+| Metric | Value |
+| --- | --- |
+| Conflict resolution p50 / p95 (ms) | 1.01 / 1.58 |
+| Raw store.add throughput | 5431 facts/s (0.18 ms per fact) |
+| Build 100-link supersession chain | 21.78 ms |
+| lineage_chain() read of 100 links | 0.63 ms |
+| Export 1100 records | 41.87 ms |
+| Import 1050 memories + 50 lineage records | 188.85 ms |
+
+## Startup (fresh interpreter, median of 3 runs)
+
+| Stage | Value |
+| --- | --- |
+| `import src.server` (cold) | 486 ms |
+| `create_app()` | 62 ms |
+| `get_app()` end to end | 6 ms |
+| Open an existing 1050-memory DB | 2.00 ms |
+| First keyword search after open | 0.48 ms |
 ```
+
+The startup probe runs `python3 -c "import src.server; create_app(); get_app()"`
+in a fresh interpreter three times and takes the median, so the server's own
+startup cost is measured without warm module caches. The store-open and
+first-search rows open the same 1,050-row database on disk.
 
 What it shows on this corpus: the keyword channel recovers every exact-token
 miss vector-only makes (0.996 → 1.000 under the shipped retriever). Knowledge
@@ -432,24 +490,38 @@ updates and abstention are perfect for all three strategies. The shipped
 retriever also beats both baselines on paraphrases (0.918 vs 0.704), because its
 fusion adds a keyword-coverage signal next to BM25.
 
-Before vs. after this pass (same corpus, same seed, same evaluation logic):
+Before vs. after the write-path pass (same probe: 1,200-memory namespace, same
+machine; retrieval corpus and evaluation logic untouched):
 
 | | Before | After | Change |
 | --- | --- | --- | --- |
-| p50, shipped retriever | 7.35 ms | 1.22 ms | 6.0× faster |
-| p95, shipped retriever | 9.59 ms | 1.72 ms | 5.6× faster |
-| p50, vector-only | 6.71 ms | 0.29 ms | 23× faster |
-| Paraphrase P@5, shipped | 0.542 | 0.918 | +0.376 |
-| Paraphrase P@5, vector-only | 0.542 | 0.704 | +0.162 |
-| Exact-token P@5, shipped | 0.999 | 1.000 | +0.001 |
-| Knowledge update / abstention | 1.0 / 1.0 | 1.0 / 1.0 | unchanged |
+| Conflict resolution per fact | 27.05 ms | 4.99 ms | 5.4× faster |
+| `lineage_chain()` over 200 links | 3.29 ms | 0.84 ms | 3.9× faster |
+| p50 search, shipped retriever | 1.09 ms | 1.09 ms | unchanged |
+| `resolve()` with 1,200 stored memories | 27 ms | 5 ms | 5.4× faster |
 
-Two changes produce that: the store keeps a per-namespace L2-normalized
-`float32` matrix of the embeddings (built on first search, invalidated by every
-write), so a search is one matmul plus a fetch of the winning rows instead of a
-Python cosine over every row; and `HashingEmbedder` now mixes word unigrams,
-word bigrams and character 3/4-grams with damped term frequencies, which finds
-morphological variants ("sync" vs "syncs") without any model download.
+Three changes produce that: conflict scanning now reads only `id, text` (one
+query) instead of materializing 1,000 full records with embeddings and
+metadata on every add; the query embedding is computed once instead of twice
+per resolve; and term matching is a cached token-set lookup instead of hundreds
+of regex searches per candidate. `lineage_chain` builds one reverse index
+instead of rescanning every lineage row for each node.
+
+Startup, measured the same way on the pre-upgrade tree and the current one
+(fresh interpreter, median of 3; noise between runs is ±20%):
+
+| | Before | After |
+| --- | --- | --- |
+| `import src.server` (cold) | 586 ms | 530 ms |
+| `create_app()` | 43 ms | 29 ms |
+| `get_app()` end to end | 8 ms | 6 ms |
+| Open an existing 1,050-memory DB | 1.1 ms | 1.0 ms |
+| First keyword search after open | 9.4 ms | 7.2 ms |
+
+Startup is dominated by importing FastAPI and Pydantic (~460 ms of the ~530 ms
+budget), so the app object is built lazily: `import src.server` has no side
+effects, logging is configured once, and `get_app()` is the only path that
+reads the environment and constructs the application.
 
 Performance budget for this corpus: p95 search under 3 ms and no quality
 regression on the four metrics above. Absolute timings move a few percent
@@ -531,6 +603,7 @@ src/
   resolver.py    ADD / UPDATE / DELETE / SKIP conflict resolution
   retriever.py   selective hybrid retrieval, cutoff, recency weighting
   server.py      UnifiedMemoryBot, FastAPI REST API, MCP stdio + POST /mcp
+  cli.py         `umemb` subcommands (add/search/list/get/delete/export/import/health)
 tests/
   test_memory_eval.py   unit tests + 5-turn evaluation
 scripts/
@@ -541,6 +614,21 @@ requirements.txt
 .env.example
 ```
 
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `umemb: command not found` | The package is not installed; run `pip install -e .` or use `python -m src.cli ...` |
+| `error: ... is not valid UTF-8` on import | The backup file is not UTF-8 JSONL; re-export it with `umemb export` |
+| `413 payload_too_large` | The body exceeds the cap; raise `UMEMB_MAX_MCP_BODY_BYTES` / `UMEMB_MAX_IMPORT_BODY_BYTES` |
+| `401` with `WWW-Authenticate: Bearer` | `UMEMB_API_KEY` is set; send `Authorization: Bearer <key>` (`/healthz` stays open) |
+| `403 origin not allowed` | A browser sent an `Origin` outside `UMEMB_ALLOWED_ORIGINS`; add it or use the CLI |
+| `fastembed` import error | The optional backend is missing; `pip install fastembed` or keep `UMEMB_EMBEDDING_PROVIDER=hashing` |
+| `database is locked` | Another process holds a long write; this build uses WAL + a 5 s busy timeout, so retry or stop the other writer |
+| `[Errno 98] Address already in use` | Pass another `--port`, or stop the process using it (`ss -ltnp`) |
+| `/docs` is blank in an offline network | Swagger UI assets come from a CDN; use `/openapi.json`, `umemb search` or the REST endpoints directly |
+| "No memories above the similarity threshold" | Search is selective by design; lower `--min-similarity` or store the fact first |
+
 ## Limitations
 
 - The default `hashing` embedder is lexical (word, bigram and character 3/4-gram
@@ -550,10 +638,11 @@ requirements.txt
   texts that share no vocabulary score near zero. Use
   `UMEMB_EMBEDDING_PROVIDER=fastembed` (local BAAI/bge-small-en-v1.5, optional
   package) or an embeddings API for semantic recall across unseen wording.
-- Vector search scans the stored rows of the selected namespace in Python.
-  That is fast for the tens of thousands of facts a personal memory layer
-  holds; a vector index (sqlite-vec, pgvector) is the next step at much larger
-  scale.
+- Vector search keeps a per-namespace, L2-normalized `float32` matrix in memory
+  and scores it in one matmul (pure-Python fallback without numpy), so it is a
+  full scan of the namespace rather than an approximate index. That is fast for
+  the tens of thousands of facts a personal memory layer holds; an ANN index
+  (sqlite-vec, pgvector) is the next step at much larger scale.
 - The heuristic fallback extractor is rule-based and deliberately conservative;
   the LLM path is what understands nuanced phrasing.
 - Single-writer SQLite: WAL plus a busy timeout keeps readers and one writer

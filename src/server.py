@@ -44,6 +44,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import sys
 import uuid
 from collections.abc import Iterator, Sequence
@@ -57,7 +58,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi import Path as ApiPath
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -92,8 +93,47 @@ __all__ = [
 logger = logging.getLogger("unified_memory")
 
 SERVER_NAME = "unified-memory-bot"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 MCP_PROTOCOL_VERSION = "2024-11-05"
+
+#: Self-contained landing page (no CDN assets) served at ``GET /``.
+_LANDING_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>unified-memory-bot</title>
+<style>
+  :root {{ color-scheme: light dark; }}
+  body {{ font: 16px/1.55 system-ui, -apple-system, Segoe UI, sans-serif;
+         max-width: 46rem; margin: 3rem auto; padding: 0 1.25rem; }}
+  code, pre {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }}
+  code {{ overflow-wrap: anywhere; }}
+  p code {{ white-space: nowrap; }}
+  pre {{ background: rgba(127,127,127,.14); padding: 0.9rem; border-radius: 8px; overflow-x: auto; }}
+  a {{ color: #2563eb; }}
+  .muted {{ opacity: .7; }}
+</style>
+</head>
+<body>
+<h1>unified-memory-bot</h1>
+<p class="muted">Selective vector + keyword memory for AI tools. Version {version}.</p>
+<ul>
+  <li><a href="/docs">API docs</a> (Swagger UI)</li>
+  <li><a href="/openapi.json">OpenAPI schema</a></li>
+  <li><a href="/healthz">Health and stats</a></li>
+</ul>
+<h2>Try it</h2>
+<pre>curl -s localhost:8000/memories -H 'content-type: application/json' \\
+  -d '{{"text": "User prefers dark mode editors"}}'
+curl -s 'localhost:8000/memories/search?q=dark+mode'</pre>
+<h2>Use it from an MCP client</h2>
+<pre>{{"mcpServers": {{"memory": {{"command": "umemb", "args": ["mcp"]}}}}}}</pre>
+<p class="muted">Namespaces keep projects isolated: pass <code>?namespace=my-project</code>.
+Set <code>UMEMB_API_KEY</code> to require bearer auth on every route except <code>/healthz</code>.</p>
+</body>
+</html>
+"""
 
 #: Namespace shape accepted by HTTP query params and request bodies.
 NAMESPACE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
@@ -493,21 +533,82 @@ def get_bot() -> UnifiedMemoryBot:
 
 
 # ------------------------------------------------------------------------- REST
+#: Client-supplied request ids are reflected into a response header, so only
+#: this shape is echoed; anything else is replaced with a generated id.
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+#: Body caps: JSON-RPC messages are small, backup imports are not.
+DEFAULT_MCP_BODY_BYTES = 1024 * 1024
+DEFAULT_IMPORT_BODY_BYTES = 64 * 1024 * 1024
+
+
+class BodyTooLarge(Exception):
+    """Request body exceeded the configured cap (answered with HTTP 413)."""
+
+
+def _body_limit(env_name: str, default: int) -> int:
+    """Read a positive byte limit from the environment, failing loudly."""
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{env_name} must be a positive integer number of bytes (got {raw!r})") from exc
+    if value <= 0:
+        raise ValueError(f"{env_name} must be greater than zero (got {value})")
+    return value
+
+
+async def _read_body_capped(request: Request, limit: int) -> bytes:
+    """Read a request body, refusing to buffer more than ``limit`` bytes."""
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            declared_bytes = int(declared)
+        except ValueError as exc:
+            raise ValueError(f"invalid Content-Length header: {declared!r}") from exc
+        if declared_bytes > limit:
+            raise BodyTooLarge(f"request body exceeds the {limit} byte limit")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise BodyTooLarge(f"request body exceeds the {limit} byte limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class RequestIdMiddleware(BaseHTTPMiddleware):
-    """Attach a request id to logs and the ``X-Request-Id`` response header."""
+    """Attach a request id to logs and the ``X-Request-Id`` response header.
+
+    Unhandled errors become the documented JSON error envelope (never a raw
+    traceback) and still carry the header, so a client can quote the id.
+    """
 
     async def dispatch(self, request: Request, call_next):  # type: ignore[override]
-        request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
+        incoming = request.headers.get("x-request-id", "")
+        request_id = incoming if _REQUEST_ID_RE.fullmatch(incoming) else uuid.uuid4().hex[:16]
         request.state.request_id = request_id
         token = _request_id_var.set(request_id)
         try:
-            response = await call_next(request)
-        except Exception:
-            logger.exception("unhandled error")
-            raise
+            try:
+                response = await call_next(request)
+            except Exception:
+                logger.exception("unhandled error")
+                response = _error(
+                    500,
+                    "internal_error",
+                    "unexpected server error; the request id is in the server log",
+                    {"request_id": request_id},
+                )
         finally:
             _request_id_var.reset(token)
         response.headers["X-Request-Id"] = request_id
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Frame-Options", "DENY")
         return response
 
 
@@ -666,6 +767,15 @@ def create_app(bot: UnifiedMemoryBot | None = None) -> FastAPI:
     async def type_error_handler(_request: Request, exc: TypeError) -> JSONResponse:
         return _error(400, "invalid_argument", str(exc))
 
+    @application.exception_handler(BodyTooLarge)
+    async def body_too_large_handler(_request: Request, exc: BodyTooLarge) -> JSONResponse:
+        return _error(413, "payload_too_large", str(exc))
+
+    @application.get("/", include_in_schema=False, response_class=HTMLResponse)
+    def index() -> HTMLResponse:
+        """Human-friendly landing page, so opening the service URL is useful."""
+        return HTMLResponse(_LANDING_PAGE.format(version=SERVER_VERSION))
+
     @application.get("/healthz", tags=["system"])
     def healthz(memory: UnifiedMemoryBot = bot_dependency) -> dict[str, Any]:
         """Liveness/readiness probe with store stats (all namespaces)."""
@@ -693,7 +803,15 @@ def create_app(bot: UnifiedMemoryBot | None = None) -> FastAPI:
         identical on both transports.
         """
         try:
-            message = json.loads(await request.body() or b"null")
+            raw = await _read_body_capped(
+                request, _body_limit("UMEMB_MAX_MCP_BODY_BYTES", DEFAULT_MCP_BODY_BYTES)
+            )
+        except BodyTooLarge as exc:
+            return _jsonrpc_error(413, -32600, str(exc))
+        except ValueError as exc:
+            return _jsonrpc_error(400, -32700, f"parse error: {exc}")
+        try:
+            message = json.loads(raw or b"null")
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             return _jsonrpc_error(400, -32700, f"parse error: {exc}")
         if not isinstance(message, dict):
@@ -829,8 +947,15 @@ def create_app(bot: UnifiedMemoryBot | None = None) -> FastAPI:
         ``superseded_by`` links kept consistent. Re-importing into a namespace
         a row already lives in keeps its id, so replays stay idempotent.
         """
-        raw = await request.body()
-        text = raw.decode("utf-8", errors="strict") if raw else ""
+        raw = await _read_body_capped(
+            request, _body_limit("UMEMB_MAX_IMPORT_BODY_BYTES", DEFAULT_IMPORT_BODY_BYTES)
+        )
+        try:
+            text = raw.decode("utf-8", errors="strict") if raw else ""
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"request body is not valid UTF-8 (bad byte at offset {exc.start})"
+            ) from exc
         records: list[dict[str, Any]] = []
         for line_no, line in enumerate(text.splitlines(), start=1):
             if not line.strip():
@@ -1218,6 +1343,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Real environment variables always win.
     load_env_file()
     parser = argparse.ArgumentParser(prog=SERVER_NAME, description="Unified vector memory service")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {SERVER_VERSION}")
     parser.add_argument("--mcp", action="store_true", help="Serve the MCP protocol on stdio")
     parser.add_argument(
         "--host",
@@ -1226,7 +1352,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
     parser.add_argument("--db", default=None, help="SQLite database path (overrides UMEMB_DB_PATH)")
-    parser.add_argument("--log-level", default=os.environ.get("LOG_LEVEL", "INFO"))
+    parser.add_argument(
+        "--log-level",
+        default=os.environ.get("LOG_LEVEL", "INFO"),
+        type=str.upper,
+        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+        help="Log verbosity (default INFO)",
+    )
     args = parser.parse_args(argv)
 
     configure_logging(args.log_level)

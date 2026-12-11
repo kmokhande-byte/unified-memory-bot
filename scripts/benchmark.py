@@ -40,6 +40,13 @@ Latency is measured per query with ``time.perf_counter`` after 20 warm-up
 queries, so it includes embedding of the query text, and reported to two
 decimal places.
 
+Write path
+    The same corpus also measures the costs that dominate ingestion:
+    ``ConflictResolver.resolve`` against a populated namespace, raw
+    ``MemoryStore.add`` throughput, building and reading a 100-link
+    supersession chain, and a full export/import round trip. Those numbers
+    regress visibly if text scanning, caching or lineage traversal gets slower.
+
 With ``UMEMB_EMBEDDING_PROVIDER=fastembed`` the shipped retriever indexes real
 sentence vectors, which is what recovers semantic recall on paraphrases; the
 default hashing embedder below is a dependency-free stand-in.
@@ -53,9 +60,14 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import json
+import os
 import random
 import statistics
+import subprocess
 import sys
+import tempfile
+import textwrap
 import time
 from pathlib import Path
 from typing import Any
@@ -66,6 +78,8 @@ if str(REPO_ROOT) not in sys.path:
 
 # The repository root has to be importable before the package can be imported,
 # so these imports cannot move to the top of the file.
+from src.extractor import ExtractedFact  # noqa: E402
+from src.resolver import ConflictResolver, ResolutionConfig  # noqa: E402
 from src.retriever import MemoryRetriever, RetrieverConfig  # noqa: E402
 from src.store import (  # noqa: E402
     DEFAULT_NAMESPACE,
@@ -255,6 +269,48 @@ STRATEGIES = (
 )
 
 
+STARTUP_PROBE = textwrap.dedent(
+    """
+    import json
+    import time
+
+    t0 = time.perf_counter()
+    import src.server
+    import_ms = (time.perf_counter() - t0) * 1000.0
+
+    t0 = time.perf_counter()
+    src.server.create_app()
+    app_ms = (time.perf_counter() - t0) * 1000.0
+
+    t0 = time.perf_counter()
+    src.server.get_app()
+    total_ms = (time.perf_counter() - t0) * 1000.0
+
+    print(json.dumps({"import": import_ms, "app": app_ms, "total": total_ms}))
+    """
+)
+
+
+def probe_startup(rounds: int = 3) -> dict[str, float]:
+    """Cold-start timings, each measured in a fresh interpreter."""
+    samples: dict[str, list[float]] = {"import": [], "app": [], "total": []}
+    with tempfile.TemporaryDirectory() as tmpdir:
+        env = {**os.environ, "UMEMB_DB_PATH": str(Path(tmpdir) / "startup.db")}
+        for _ in range(rounds):
+            completed = subprocess.run(
+                [sys.executable, "-c", STARTUP_PROBE],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload = json.loads(completed.stdout.strip().splitlines()[-1])
+            for key in samples:
+                samples[key].append(payload[key])
+    return {key: statistics.median(values) for key, values in samples.items()}
+
+
 def run(seed: int) -> int:
     rng = random.Random(seed)
     started = time.perf_counter()
@@ -388,6 +444,95 @@ def run(seed: int) -> int:
         "Latency samples per strategy: "
         f"{results['vector']['samples']} measured queries after a 20-query warm-up."
     )
+
+    # -------------------------------------------------------------- write path
+    resolver = ConflictResolver(store, ResolutionConfig())
+    resolve_samples: list[float] = []
+    for offset, topic in enumerate(topics[:40]):
+        fact = ExtractedFact(
+            text=f"The {topic['phrase']} alert threshold is {60 + offset} percent.",
+            category="fact",
+        )
+        begin = time.perf_counter()
+        resolver.resolve(fact, namespace=topic["namespace"])
+        resolve_samples.append((time.perf_counter() - begin) * 1000.0)
+
+    ingest_store = MemoryStore(":memory:", HashingEmbedder(dim=EMBEDDER_DIM))
+    ingest_count = 200
+    begin = time.perf_counter()
+    for index in range(ingest_count):
+        ingest_store.add(f"Ingest benchmark fact {index} about ledger {index % 17}.")
+    ingest_seconds = time.perf_counter() - begin
+
+    chain_store = MemoryStore(":memory:", HashingEmbedder(dim=EMBEDDER_DIM))
+    begin = time.perf_counter()
+    head = chain_store.add("Version 0 of the release runbook lives in the wiki.")
+    for index in range(1, 101):
+        head, _ = chain_store.replace(
+            [head.id], f"Version {index} of the release runbook lives in the wiki."
+        )
+    chain_build_ms = (time.perf_counter() - begin) * 1000.0
+    begin = time.perf_counter()
+    chain = chain_store.lineage_chain(head.id, limit=1000)
+    chain_read_ms = (time.perf_counter() - begin) * 1000.0
+
+    begin = time.perf_counter()
+    backup = [record for namespace in NAMESPACES for record in store.export_records(namespace)]
+    export_ms = (time.perf_counter() - begin) * 1000.0
+    restored_store = MemoryStore(":memory:", HashingEmbedder(dim=EMBEDDER_DIM))
+    begin = time.perf_counter()
+    restored_counts = restored_store.import_records(backup)
+    import_ms = (time.perf_counter() - begin) * 1000.0
+
+    print()
+    print("## Write path (same corpus)")
+    print()
+    print("| Metric | Value |")
+    print("| --- | --- |")
+    print(
+        f"| Conflict resolution p50 / p95 (ms) | "
+        f"{statistics.median(resolve_samples):.2f} / "
+        f"{statistics.quantiles(resolve_samples, n=100)[94]:.2f} |"
+    )
+    print(
+        f"| Raw store.add throughput | {ingest_count / ingest_seconds:.0f} facts/s "
+        f"({ingest_seconds / ingest_count * 1000:.2f} ms per fact) |"
+    )
+    print(f"| Build 100-link supersession chain | {chain_build_ms:.2f} ms |")
+    print(f"| lineage_chain() read of {len(chain)} links | {chain_read_ms:.2f} ms |")
+    print(
+        f"| Export {len(backup)} records | {export_ms:.2f} ms |"
+    )
+    print(
+        f"| Import {restored_counts['memories']} memories + "
+        f"{restored_counts['lineage']} lineage records | {import_ms:.2f} ms |"
+    )
+
+    # ---------------------------------------------------------------- startup
+    startup = probe_startup()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        open_db = str(Path(tmpdir) / "open.db")
+        warm = MemoryStore(open_db, HashingEmbedder(dim=EMBEDDER_DIM))
+        warm.import_records(backup)
+        warm.close()
+        begin = time.perf_counter()
+        reopened = MemoryStore(open_db, HashingEmbedder(dim=EMBEDDER_DIM))
+        open_ms = (time.perf_counter() - begin) * 1000.0
+        begin = time.perf_counter()
+        reopened.keyword_search("cobalt pipeline ledger", limit=LIMIT)
+        first_search_ms = (time.perf_counter() - begin) * 1000.0
+        reopened.close()
+
+    print()
+    print("## Startup (fresh interpreter, median of 3 runs)")
+    print()
+    print("| Stage | Value |")
+    print("| --- | --- |")
+    print(f"| `import src.server` (cold) | {startup['import']:.0f} ms |")
+    print(f"| `create_app()` | {startup['app']:.0f} ms |")
+    print(f"| `get_app()` end to end | {startup['total']:.0f} ms |")
+    print(f"| Open an existing {len(backup) - len(updated)}-memory DB | {open_ms:.2f} ms |")
+    print(f"| First keyword search after open | {first_search_ms:.2f} ms |")
     return 0
 
 

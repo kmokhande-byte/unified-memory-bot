@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from functools import lru_cache
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -97,17 +98,6 @@ SCOPE_GROUPS: dict[str, tuple[str, ...]] = {
     "runtime": ("browser", "server", "worker", "mobile", "desktop", "cli"),
 }
 
-_SCOPE_PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
-    group: [(term, re.compile(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])")) for term in terms]
-    for group, terms in SCOPE_GROUPS.items()
-}
-
-_GROUP_PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
-    group: [(term, re.compile(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])")) for term in terms]
-    for group, terms in CONFLICT_GROUPS.items()
-}
-
-
 @dataclass
 class ResolutionConfig:
     """Tunable thresholds for the resolver."""
@@ -120,8 +110,34 @@ class ResolutionConfig:
     max_metadata_keys: int = 32
 
 
-def _norm_terms(text: str) -> set[str]:
-    return set(_WORD_RE.findall(text.lower()))
+#: Single-word terms are matched with a set lookup (cheap); only multi-word or
+#: punctuated terms ("dark mode", "fly.io", "on-prem") keep a regex.
+_SINGLE_TOKEN = re.compile(r"[a-z0-9]+")
+_Compiled = tuple[frozenset[str], tuple[tuple[str, re.Pattern[str]], ...]]
+
+
+def _compile_terms(terms: tuple[str, ...]) -> _Compiled:
+    single = frozenset(term for term in terms if _SINGLE_TOKEN.fullmatch(term))
+    phrases = tuple(
+        (term, re.compile(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])"))
+        for term in terms
+        if term not in single
+    )
+    return single, phrases
+
+
+_CONFLICT_COMPILED: dict[str, _Compiled] = {
+    group: _compile_terms(terms) for group, terms in CONFLICT_GROUPS.items()
+}
+_SCOPE_COMPILED: dict[str, _Compiled] = {
+    group: _compile_terms(terms) for group, terms in SCOPE_GROUPS.items()
+}
+_CONFLICT_ORDER: tuple[str, ...] = tuple(CONFLICT_GROUPS)
+
+
+@lru_cache(maxsize=4096)
+def _norm_terms(text: str) -> frozenset[str]:
+    return frozenset(_WORD_RE.findall(text.lower()))
 
 
 def token_jaccard(a: str, b: str) -> float:
@@ -133,26 +149,63 @@ def token_jaccard(a: str, b: str) -> float:
     return len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
 
 
-def _group_terms(text: str, patterns: list[tuple[str, re.Pattern[str]]]) -> set[str]:
-    lowered = text.lower()
-    return {term for term, pattern in patterns if pattern.search(lowered)}
+def _terms_in(tokens: frozenset[str], lowered: str, compiled: _Compiled) -> frozenset[str]:
+    single, phrases = compiled
+    found = tokens & single
+    if phrases:
+        found = found | {term for term, pattern in phrases if pattern.search(lowered)}
+    return frozenset(found)
 
 
-def _target_terms(text: str, patterns: list[tuple[str, re.Pattern[str]]]) -> set[str]:
+def _target_terms_in(
+    tokens: frozenset[str], lowered: str, compiled: _Compiled
+) -> frozenset[str]:
     """Terms the text is committing to.
 
     "We migrated from MySQL to Postgres" mentions two database terms but is
     really about Postgres, so when a replacement marker with "to" is present
     only the terms after the last " to " count.
     """
-    terms = _group_terms(text, patterns)
-    lowered = text.lower()
-    if len(terms) > 1 and " to " in lowered and any(marker in lowered for marker in _REPLACEMENT_MARKERS):
+    terms = _terms_in(tokens, lowered, compiled)
+    if (
+        len(terms) > 1
+        and " to " in lowered
+        and any(marker in lowered for marker in _REPLACEMENT_MARKERS)
+    ):
         tail = lowered.rsplit(" to ", 1)[1]
-        target = _group_terms(tail, patterns)
+        target = _terms_in(frozenset(_WORD_RE.findall(tail)), tail, compiled)
         if target:
             return target
     return terms
+
+
+@lru_cache(maxsize=4096)
+def _conflict_signature(
+    text: str,
+) -> tuple[tuple[frozenset[str], ...], tuple[frozenset[str], ...]]:
+    """``(terms mentioned, terms committed to)`` per conflict group, cached.
+
+    Conflict scanning compares one new fact against every stored text, so the
+    same text is analysed repeatedly; the cache turns that into one pass.
+    """
+    lowered = text.lower()
+    tokens = frozenset(_WORD_RE.findall(lowered))
+    mentioned = tuple(
+        _terms_in(tokens, lowered, _CONFLICT_COMPILED[group]) for group in _CONFLICT_ORDER
+    )
+    committed = tuple(
+        _target_terms_in(tokens, lowered, _CONFLICT_COMPILED[group]) for group in _CONFLICT_ORDER
+    )
+    return mentioned, committed
+
+
+@lru_cache(maxsize=4096)
+def _scope_signature(text: str) -> tuple[frozenset[str], ...]:
+    lowered = text.lower()
+    tokens = frozenset(_WORD_RE.findall(lowered))
+    return tuple(
+        _terms_in(tokens, lowered, compiled) for compiled in _SCOPE_COMPILED.values()
+    )
 
 
 def find_conflict_group(old_text: str, new_text: str) -> str | None:
@@ -161,10 +214,10 @@ def find_conflict_group(old_text: str, new_text: str) -> str | None:
     Example: ``("I use MySQL", "We migrated to Postgres")`` -> ``"database"``.
     Returns ``None`` when they agree, cover different groups, or one is silent.
     """
-    for group, patterns in _GROUP_PATTERNS.items():
-        old_terms = _group_terms(old_text, patterns)
-        new_terms = _target_terms(new_text, patterns)
-        if old_terms and new_terms and old_terms.isdisjoint(new_terms):
+    old_terms, _ = _conflict_signature(old_text)
+    _, new_terms = _conflict_signature(new_text)
+    for index, group in enumerate(_CONFLICT_ORDER):
+        if old_terms[index] and new_terms[index] and old_terms[index].isdisjoint(new_terms[index]):
             return group
     return None
 
@@ -184,9 +237,7 @@ def scopes_differ(text_a: str, text_b: str) -> bool:
     Scope differences mean the facts are not alternatives, so the resolver
     never overwrites one with the other.
     """
-    for patterns in _SCOPE_PATTERNS.values():
-        terms_a = _group_terms(text_a, patterns)
-        terms_b = _group_terms(text_b, patterns)
+    for terms_a, terms_b in zip(_scope_signature(text_a), _scope_signature(text_b)):
         if terms_a and terms_b and terms_a.isdisjoint(terms_b):
             return True
     return False
@@ -258,16 +309,26 @@ class ConflictResolver:
                 return
             pairs[record.id] = (record, cosine_similarity(query_embedding, record.embedding))
 
+        # Reuse the embedding computed above: ``vector_search`` would otherwise
+        # embed the same text a second time (a paid API call for some providers).
         for record, _ in self.store.vector_search(
-            query_text=fact.text, limit=self.config.top_k, namespace=namespace
+            query_embedding=query_embedding, limit=self.config.top_k, namespace=namespace
         ):
             add(record)
         for record, _ in self.store.keyword_search(
             fact.text, limit=self.config.top_k, namespace=namespace
         ):
             add(record)
-        for record in self.store.list_memories(limit=1000, namespace=namespace):
-            if record.id not in pairs and find_conflict_group(record.text, fact.text) is not None:
+        # Scan every text (not just the newest 1000) for contradicting options.
+        # Only ids that actually conflict are materialized, so this stays cheap
+        # even in large namespaces.
+        conflict_ids = [
+            memory_id
+            for memory_id, text in self.store.iter_memory_texts(namespace=namespace)
+            if memory_id not in pairs and find_conflict_group(text, fact.text) is not None
+        ]
+        for memory_id, record in self.store.get_many(conflict_ids, namespace=namespace).items():
+            if record.id not in pairs:
                 add(record)
 
         return sorted(pairs.values(), key=lambda pair: pair[1], reverse=True)

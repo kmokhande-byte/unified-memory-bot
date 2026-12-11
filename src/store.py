@@ -708,7 +708,12 @@ class MemoryStore:
         metadata: dict[str, Any] | None = None,
         namespace: str = DEFAULT_NAMESPACE,
     ) -> MemoryRecord | None:
-        """Update a memory's text and/or metadata; re-embeds when text changes."""
+        """Update a memory's text and/or metadata; re-embeds when text changes.
+
+        The row is re-read inside the write transaction before the index is
+        touched, so a concurrent delete either wins (``None`` is returned and
+        no orphan FTS row is written) or loses, never both.
+        """
         namespace = validate_namespace(namespace)
         with self._lock:
             row = self._conn.execute(
@@ -722,13 +727,22 @@ class MemoryStore:
         new_metadata = json.dumps(metadata, sort_keys=True) if metadata is not None else row["metadata"]
         if new_text == row["text"] and new_metadata == row["metadata"]:
             return self.get(memory_id, namespace=namespace)
-        embedding = (
-            self.embedder.embed([new_text])[0]
-            if new_text != row["text"]
-            else _deserialize_embedding(row["embedding"])
-        )
+        # Embed outside the lock: providers may do network I/O. Legacy rows
+        # with a NULL embedding also take this path so they heal on update.
+        embedding: list[float] | None = None
+        if new_text != row["text"] or row["embedding"] is None:
+            embedding = self.embedder.embed([new_text])[0]
+        updated = False
         with self._lock, self._conn:
-            self._conn.execute(
+            current = self._conn.execute(
+                "SELECT text, embedding FROM memories WHERE id = ? AND namespace = ?",
+                (memory_id, namespace),
+            ).fetchone()
+            if current is None:
+                return None
+            if embedding is None:
+                embedding = _deserialize_embedding(current["embedding"])
+            cursor = self._conn.execute(
                 "UPDATE memories SET text = ?, embedding = ?, metadata = ?, updated_at = ?"
                 " WHERE id = ? AND namespace = ?",
                 (
@@ -740,8 +754,12 @@ class MemoryStore:
                     namespace,
                 ),
             )
-            self._index_fts(memory_id, new_text)
-            self.invalidate_vector_cache(namespace)
+            if cursor.rowcount > 0:
+                updated = True
+                self._index_fts(memory_id, new_text)
+                self.invalidate_vector_cache(namespace)
+        if not updated:
+            return None
         return self.get(memory_id, namespace=namespace)
 
     def delete(self, memory_id: str, namespace: str = DEFAULT_NAMESPACE) -> bool:
@@ -871,6 +889,11 @@ class MemoryStore:
                 (namespace,),
             ).fetchall()
         entries = {row["memory_id"]: row for row in rows}
+        # Reverse index once: walking the graph is then linear in the chain
+        # length instead of scanning every lineage row per node.
+        children: dict[str, list[str]] = {}
+        for old_id, row in entries.items():
+            children.setdefault(row["superseded_by"], []).append(old_id)
         chain: set[str] = set()
         frontier = [memory_id]
         while frontier:
@@ -882,8 +905,8 @@ class MemoryStore:
                 replacement = entries[current]["superseded_by"]
                 if replacement and replacement not in chain:
                     frontier.append(replacement)
-            for old_id, row in entries.items():
-                if row["superseded_by"] == current and old_id not in chain:
+            for old_id in children.get(current, ()):
+                if old_id not in chain:
                     frontier.append(old_id)
         ordered = sorted(
             (entries[entry_id] for entry_id in chain if entry_id in entries),
@@ -974,6 +997,24 @@ class MemoryStore:
                 (namespace, limit, max(0, offset)),
             ).fetchall()
         return [self._row_to_record(row) for row in rows]
+
+    def iter_memory_texts(
+        self, namespace: str = DEFAULT_NAMESPACE
+    ) -> list[tuple[str, str]]:
+        """``(id, text)`` for every memory in ``namespace``, newest-first.
+
+        Reads only two columns: conflict scanning needs the text, never the
+        embeddings or metadata, and decoding those for every row made writes
+        cost O(namespace) JSON and float parsing.
+        """
+        namespace = validate_namespace(namespace)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, text FROM memories WHERE namespace = ?"
+                " ORDER BY updated_at DESC, id",
+                (namespace,),
+            ).fetchall()
+        return [(row["id"], row["text"]) for row in rows]
 
     def count(self, namespace: str | None = None) -> int:
         """Number of memories, optionally scoped to one namespace (``None`` = all)."""
