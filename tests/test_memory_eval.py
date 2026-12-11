@@ -340,6 +340,90 @@ class TestResolver:
         assert any("MySQL" in text for text in texts)
         assert any("Postgres" in text for text in texts)
 
+    def test_negation_retracts_stale_fact(self, resolver: ConflictResolver, store: MemoryStore) -> None:
+        """Regression: "I no longer use X" used to be ADDed, leaving the stale
+        fact and its negation both active."""
+        old, _ = resolver.apply(ExtractedFact(text="I use MongoDB for the analytics service."))
+        resolution, record = resolver.apply(ExtractedFact(text="I no longer use MongoDB."))
+        assert resolution.action is Action.DELETE
+        assert old.result_id in resolution.removed_ids
+        assert store.get(old.result_id) is None
+        assert record is None or "no longer" not in record.text
+        assert store.count() == 0
+
+    def test_cancellation_retracts_scheduled_fact(self, resolver: ConflictResolver, store: MemoryStore) -> None:
+        old, _ = resolver.apply(ExtractedFact(text="Deploy the release at noon on Friday."))
+        resolution, _ = resolver.apply(ExtractedFact(text="Cancel the deploy on Friday."))
+        assert resolution.action is Action.DELETE
+        assert old.result_id in resolution.removed_ids
+        assert store.count() == 0
+
+    def test_update_preserves_unrelated_attribute(self, resolver: ConflictResolver, store: MemoryStore) -> None:
+        """Regression: updating where Alice lives used to wipe her tea preference."""
+        resolver.apply(ExtractedFact(text="Alice likes tea."))
+        resolution, _ = resolver.apply(ExtractedFact(text="Alice lives in Paris now."))
+        assert resolution.action in (Action.ADD, Action.UPDATE)
+        assert store.count() == 2
+        texts = [text for _, text in store.iter_memory_texts(namespace="default")]
+        assert any("Paris" in text for text in texts)
+        assert any("tea" in text for text in texts)
+
+    def test_distinct_people_do_not_overwrite_each_other(self, resolver: ConflictResolver, store: MemoryStore) -> None:
+        """Regression: "Bob prefers Vim" used to UPDATE (overwrite) Alice's fact."""
+        first, _ = resolver.apply(ExtractedFact(text="Alice prefers Vim for editing."))
+        resolution, _ = resolver.apply(ExtractedFact(text="Bob prefers Vim for editing."))
+        assert resolution.action is Action.ADD
+        assert store.get(first.result_id) is not None
+        assert store.count() == 2
+
+    def test_identifier_versions_stay_separate(self, resolver: ConflictResolver, store: MemoryStore) -> None:
+        """Regression: v2.3 vs v2.4 used to be merged as near-duplicates."""
+        first, _ = resolver.apply(ExtractedFact(text="Deploy version is v2.3 for the billing service."))
+        resolution, _ = resolver.apply(ExtractedFact(text="Deploy version is v2.4 for the billing service."))
+        assert resolution.action is Action.ADD
+        assert store.get(first.result_id) is not None
+        assert store.count() == 2
+
+    def test_identifier_tickets_stay_separate(self, resolver: ConflictResolver, store: MemoryStore) -> None:
+        first, _ = resolver.apply(ExtractedFact(text="Search ticket ERR-0412 is about login failures."))
+        resolution, _ = resolver.apply(ExtractedFact(text="Search ticket ERR-0413 is about login failures."))
+        assert resolution.action is Action.ADD
+        assert store.get(first.result_id) is not None
+
+    def test_user_ids_stay_separate(self, resolver: ConflictResolver, store: MemoryStore) -> None:
+        first, _ = resolver.apply(ExtractedFact(text="user_id_42 requested a refund."))
+        resolution, _ = resolver.apply(ExtractedFact(text="user_id_43 requested a refund."))
+        assert resolution.action is Action.ADD
+        assert store.get(first.result_id) is not None
+
+    def test_acronyms_do_not_split_entities(self, resolver: ConflictResolver, store: MemoryStore) -> None:
+        """AWS/API are ordinary words, not identifiers: a refinement still updates."""
+        original, _ = resolver.apply(ExtractedFact(text="Our staging server runs on AWS in the US."))
+        resolution, record = resolver.apply(ExtractedFact(text="Our staging server runs on AWS in the EU region."))
+        assert resolution.action is Action.UPDATE
+        assert resolution.memory_id == original.result_id
+        assert record is not None and "EU" in record.text
+
+    def test_paraphrase_still_merges(self, resolver: ConflictResolver, store: MemoryStore) -> None:
+        """True paraphrases of the same fact must still be deduplicated."""
+        first, _ = resolver.apply(ExtractedFact(text="I like Python for scripting."))
+        resolution, _ = resolver.apply(ExtractedFact(text="I love Python for scripting."))
+        assert resolution.action is Action.UPDATE
+        assert resolution.memory_id == first.result_id
+        assert store.count() == 1
+
+    def test_sequential_lineage_chain_a_b_c(self, resolver: ConflictResolver, store: MemoryStore) -> None:
+        """A -> B -> C updates leave one active memory with a lineage chain."""
+        a, _ = resolver.apply(ExtractedFact(text="My favorite database is MySQL."))
+        b_res, _ = resolver.apply(ExtractedFact(text="I switched my favorite database to Postgres."))
+        assert b_res.action is Action.DELETE and a.result_id in b_res.removed_ids
+        c_res, record = resolver.apply(ExtractedFact(text="I switched my favorite database to DuckDB."))
+        assert c_res.action is Action.DELETE
+        assert store.count() == 1
+        assert record is not None and "DuckDB" in record.text
+        lineage = store.lineage(record.id)
+        assert lineage  # the B -> C link is recorded even for a pure delete
+
     def test_conflict_group_detection(self) -> None:
         assert find_conflict_group("I use MySQL", "We migrated to Postgres") == "database"
         assert find_conflict_group("I use MySQL", "MySQL is the database") is None
@@ -1931,3 +2015,80 @@ class TestUsabilitySurface:
 
         assert cli.main(["health", "--db", target]) == 0
         assert json.loads(capsys.readouterr().out)["memories"] >= 1
+
+    @pytest.mark.parametrize("client", ["claude", "cursor", "generic"])
+    def test_cli_setup_prints_usable_mcp_config(
+        self, client: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        assert cli.main(["setup", "--client", client]) == 0
+        printed = capsys.readouterr().out
+        blocks: list[dict] = []
+        buffer: list[str] = []
+        for line in printed.splitlines():
+            if line.startswith("{"):
+                buffer = [line]
+            elif buffer:
+                buffer.append(line)
+                if line.startswith("}"):
+                    blocks.append(json.loads("\n".join(buffer)))
+                    buffer = []
+        assert blocks, f"{client} printed no JSON config"
+        assert all("mcpServers" in block for block in blocks)
+        server = blocks[0]["mcpServers"]["unified-memory-bot"]
+        assert server["command"] == "umemb"
+        assert server["args"] == ["mcp"]
+
+
+class TestWritePathSpeedups:
+    """The speed pass must not change behaviour under scale or caching."""
+
+    def test_conflict_beyond_a_newest_window_is_still_found(
+        self, store: MemoryStore, resolver: ConflictResolver
+    ) -> None:
+        """An old contradicting memory is resolved, not missed with the corpus size."""
+        old, _ = resolver.apply(
+            ExtractedFact(text="The billing service stores its exports in MySQL."),
+            namespace="scale",
+        )
+        for index in range(1300):
+            store.add(
+                f"Unrelated operational note {index} about the {index} queue worker.",
+                namespace="scale",
+            )
+        assert store.get(old.result_id, namespace="scale") is not None
+
+        resolution, record = resolver.apply(
+            ExtractedFact(text="We migrated to Postgres for the billing service exports."),
+            namespace="scale",
+        )
+        assert resolution.action is Action.DELETE
+        assert old.result_id in resolution.removed_ids
+        assert store.get(old.result_id, namespace="scale") is None
+        assert record is not None and "Postgres" in record.text
+
+    def test_vector_index_follows_appends_and_invalidates_on_delete(
+        self, store: MemoryStore
+    ) -> None:
+        """A search after an add sees it; a delete is never served from cache."""
+        first = store.add("The alpha report ships from the nightly job.", namespace="alpha")
+        hits = store.vector_search(
+            query_text="alpha report nightly job", limit=5, namespace="alpha"
+        )
+        assert {record.id for record, _score in hits} == {first.id}
+        cached = store._vector_cache["alpha"]
+
+        second = store.add("The beta report ships from the hourly job.", namespace="alpha")
+        assert store._vector_cache["alpha"] is cached
+        hits = store.vector_search(query_text="beta report hourly job", limit=5, namespace="alpha")
+        assert second.id in {record.id for record, _score in hits}
+
+        store.delete(second.id, namespace="alpha")
+        hits = store.vector_search(query_text="beta report hourly job", limit=5, namespace="alpha")
+        assert second.id not in {record.id for record, _score in hits}
+
+    def test_query_embedding_cache_survives_writes(self, store: MemoryStore) -> None:
+        """Repeated queries reuse one embedding; a new fact does not evict it."""
+        store.add("Retention for the audit log is ninety days.", namespace="cache")
+        first = store.embed_query("how long is audit log retention")
+        store.add("Retention for the trace log is thirty days.", namespace="cache")
+        assert store.embed_query("how long is audit log retention") is first

@@ -104,6 +104,7 @@ umemb get ID | umemb delete ID
 umemb export -n NAMESPACE [-o backup.jsonl] [--no-embeddings]
 umemb import backup.jsonl [-n NEW_NAMESPACE]     # '-' reads stdin
 umemb health [--url http://127.0.0.1:8000]       # local stats or a remote probe
+umemb setup [--client claude|cursor|generic]     # ready-to-paste MCP client config
 umemb version
 ```
 
@@ -407,7 +408,7 @@ loaded by the CLI entry point (`python -m src.server`), never at import time.
 python -m pytest -q
 ```
 
-135 tests, no network required: store CRUD and persistence, FTS5 ranking with
+169 tests, no network required: store CRUD and persistence, FTS5 ranking with
 sanitized special-character queries (`ERR-404`, `C++`, `user:admin`),
 WAL/busy-timeout pragmas and legacy-schema migration, namespace isolation
 across add/search/list/delete, cross-namespace delete and supersede protection,
@@ -443,7 +444,7 @@ python3 scripts/benchmark.py          # add --seed N to change the corpus
 Output of the run on this machine:
 
 ```
-Corpus: 1050 memories in 4 namespaces, 200 topics x 5 facts, 50 superseded facts. Embedder: HashingEmbedder(dim=256). Seed: 7. Seeding time: 0.53 s.
+Corpus: 1050 memories in 4 namespaces, 200 topics x 5 facts, 50 superseded facts. Embedder: HashingEmbedder(dim=256). Seed: 7. Seeding time: 0.44 s.
 Queries: 200 exact-token, 200 paraphrased, 50 knowledge-update, 20 unseen. Thresholds: cosine >= 0.3, RRF k = 60, limit = 5.
 
 | Metric | Vector-only | Reference RRF | Shipped Hybrid (MemoryRetriever) |
@@ -452,8 +453,8 @@ Queries: 200 exact-token, 200 paraphrased, 50 knowledge-update, 20 unseen. Thres
 | Precision@5, paraphrased queries | 704/1000 = 0.704 | 704/1000 = 0.704 | 918/1000 = 0.918 |
 | Knowledge-update accuracy | 50/50 = 1.0 | 50/50 = 1.0 | 50/50 = 1.0 |
 | Abstention rate (unseen topics) | 20/20 = 1.0 | 20/20 = 1.0 | 20/20 = 1.0 |
-| p50 search latency (ms) | 0.28 | 0.68 | 1.15 |
-| p95 search latency (ms) | 0.40 | 0.99 | 1.65 |
+| p50 search latency (ms) | 0.22 | 0.52 | 0.59 |
+| p95 search latency (ms) | 0.33 | 0.73 | 0.81 |
 
 Latency samples per strategy: 1200 measured queries after a 20-query warm-up.
 
@@ -461,22 +462,75 @@ Latency samples per strategy: 1200 measured queries after a 20-query warm-up.
 
 | Metric | Value |
 | --- | --- |
-| Conflict resolution p50 / p95 (ms) | 1.01 / 1.58 |
-| Raw store.add throughput | 5431 facts/s (0.18 ms per fact) |
-| Build 100-link supersession chain | 21.78 ms |
-| lineage_chain() read of 100 links | 0.63 ms |
-| Export 1100 records | 41.87 ms |
-| Import 1050 memories + 50 lineage records | 188.85 ms |
+| Conflict resolution p50 / p95 (ms) | 0.90 / 1.30 |
+| Raw store.add throughput | 5608 facts/s (0.18 ms per fact) |
+| Build 100-link supersession chain | 43.89 ms |
+| lineage_chain() read of 100 links | 1.01 ms |
+| Export 1100 records | 47.39 ms |
+| Import 1050 memories + 50 lineage records | 37.01 ms |
+
+## Scale (1,050 vs 10,000 memories)
+
+The same metrics again at ten times the corpus size, on one machine, with the
+same embedder and thresholds. Accuracy is unchanged at both sizes; latency and
+memory stay flat enough to be useful on a phone-sized database too.
+
+| Metric | 1,050 memories | 10,000 memories |
+| --- | --- | --- |
+| Single `add()` throughput | 3122 facts/s (0.32 ms per fact) | 2970 facts/s (0.34 ms per fact) |
+| Batch add (`import_records`) throughput | 47527 facts/s (0.02 ms per fact) | 53088 facts/s (0.02 ms per fact) |
+| Conflict resolution p50 / p95 / p99 (ms) | 0.55 / 0.77 / 1.16 | 0.83 / 0.92 / 1.61 |
+| Hybrid search p50 / p95 / p99 (ms), cold | 0.65 / 0.84 / 0.94 | 1.61 / 2.24 / 3.23 |
+| Hybrid search p50 / p95 / p99 (ms), warm cache | 0.62 / 0.82 / 0.92 | 1.54 / 2.11 / 4.17 |
+| Export / import whole corpus (ms) | 29 / 42 (1150 records) | 309 / 315 (10100 records) |
+| Precision@5, exact technical tokens | 750/750 = 1.000 | 750/750 = 1.000 |
+| Precision@5, paraphrased queries | 694/750 = 0.925 | 641/750 = 0.855 |
+| Knowledge-update accuracy | 50/50 = 1.000 | 50/50 = 1.000 |
+| Abstention rate (unseen topics) | 20/20 = 1.000 | 20/20 = 1.000 |
+| Peak Python heap (build + search) | 3.3 MiB | 28.6 MiB |
+
+What keeps those numbers flat: writes append to the per-namespace vector index
+instead of rebuilding it, a fresh insert skips the FTS5 delete (whose
+`memory_id` column is UNINDEXED and therefore scans), conflict candidates come
+from the FTS index instead of a namespace scan, query embeddings are memoized,
+imports run one batched transaction, and the covering `(namespace, updated_at,
+id)` / `(namespace, created_at, id)` indexes serve ordered reads. The
+paraphrase number at 10k (0.855) is lower than at 1k only because ten times as
+many memories compete for five result slots.
+
+## Scenario accuracy (shipped retriever / resolver)
+
+Four harder cases beyond topic recall, run over the same corpus by
+`scripts/benchmark.py`:
+
+| Scenario | Score |
+| --- | --- |
+| Multi-hop composite recall (two topics per query) | 0.620 |
+| Lineage chain A->B->C answers newest only | 1.000 |
+| Near-miss distractors ranked below the true fact | 1.000 |
+| Retractions leave zero active memories | 1.000 |
+
+Multi-hop is the weakest number and the honest one: a single query naming two
+topics retrieves five rows, so at best half of a ten-fact ground truth fits in
+the result window. The other three are exact by construction: a supersession
+chain exposes only its newest value to retrieval, a memory differing from the
+true fact by one region/code identifier is ranked below it, and a retraction
+("no longer use X", "cancelled Y") removes or supersedes instead of storing a
+stale active fact.
+
+When `fastembed` is installed the benchmark also prints a vector-only vs
+shipped-retriever comparison under real sentence embeddings; without it that
+section reports itself as skipped rather than inventing numbers.
 
 ## Startup (fresh interpreter, median of 3 runs)
 
 | Stage | Value |
 | --- | --- |
-| `import src.server` (cold) | 486 ms |
-| `create_app()` | 62 ms |
-| `get_app()` end to end | 6 ms |
-| Open an existing 1050-memory DB | 2.00 ms |
-| First keyword search after open | 0.48 ms |
+| `import src.server` (cold) | 484 ms |
+| `create_app()` | 33 ms |
+| `get_app()` end to end | 9 ms |
+| Open an existing 1050-memory DB | 1.37 ms |
+| First keyword search after open | 0.15 ms |
 ```
 
 The startup probe runs `python3 -c "import src.server; create_app(); get_app()"`
@@ -490,22 +544,40 @@ updates and abstention are perfect for all three strategies. The shipped
 retriever also beats both baselines on paraphrases (0.918 vs 0.704), because its
 fusion adds a keyword-coverage signal next to BM25.
 
-Before vs. after the write-path pass (same probe: 1,200-memory namespace, same
-machine; retrieval corpus and evaluation logic untouched):
+Before vs. after the speed pass, measured with the same scale probe on the
+pre-optimization tree and the current one (retrieval corpus, queries and
+evaluation logic untouched, so the accuracy rows are a parity check):
 
-| | Before | After | Change |
+| At 10,000 memories | Before | After | Change |
 | --- | --- | --- | --- |
-| Conflict resolution per fact | 27.05 ms | 4.99 ms | 5.4× faster |
-| `lineage_chain()` over 200 links | 3.29 ms | 0.84 ms | 3.9× faster |
-| p50 search, shipped retriever | 1.09 ms | 1.09 ms | unchanged |
-| `resolve()` with 1,200 stored memories | 27 ms | 5 ms | 5.4× faster |
+| Single `add()` throughput | 816 facts/s | 3,014 facts/s | 3.7× |
+| Batch import throughput | 8,631 facts/s | 53,335 facts/s | 6.2× |
+| Conflict resolution p50 | 82.37 ms | 0.94 ms | 88× |
+| Conflict resolution p99 | 142.67 ms | 2.22 ms | 64× |
+| Hybrid search p50 | 3.16 ms | 1.61 ms | 2.0× |
+| Export / import whole corpus | 455 / 10,042 ms | 308 / 348 ms | 1.5× / 29× |
+| Peak heap, build + search | 37.4 MiB | 28.6 MiB | −24% |
 
-Three changes produce that: conflict scanning now reads only `id, text` (one
-query) instead of materializing 1,000 full records with embeddings and
-metadata on every add; the query embedding is computed once instead of twice
-per resolve; and term matching is a cached token-set lookup instead of hundreds
-of regex searches per candidate. `lineage_chain` builds one reverse index
-instead of rescanning every lineage row for each node.
+| At 1,050 memories | Before | After | Change |
+| --- | --- | --- | --- |
+| Single `add()` throughput | 2,065 facts/s | 3,000 facts/s | 1.5× |
+| Batch import throughput | 8,660 facts/s | 46,508 facts/s | 5.4× |
+| Conflict resolution p50 / p99 | 1.26 / 18.70 ms | 0.58 / 1.15 ms | 2.2× / 16× |
+| Hybrid search p50 | 1.19 ms | 0.61 ms | 1.95× |
+| Export / import whole corpus | 36 / 227 ms | 28 / 45 ms | 1.3× / 5× |
+
+Accuracy is identical on every scored metric at both sizes (exact-token P@5
+1.000, paraphrase P@5 0.925 / 0.855, knowledge update 1.000, abstention 1.000),
+so the speed comes from how the work is done, not from what is returned.
+
+Three changes produce that: the active-namespace vectors live in one
+L2-normalized `float32` matrix that is built lazily, extended in place on insert
+and scored with a single matmul (with a pure-Python fallback); conflict scanning
+reads only `id, text` in one query and compares cached token sets instead of
+materializing full records and running per-candidate similarity; and imports
+write in bounded transactions instead of one commit per record.
+`lineage_chain` builds one reverse index instead of rescanning every lineage row
+for each node.
 
 Startup, measured the same way on the pre-upgrade tree and the current one
 (fresh interpreter, median of 3; noise between runs is ±20%):
@@ -547,6 +619,17 @@ docker run -p 9000:9000 -e PORT=9000 -v "$PWD/data:/data" unified-memory-bot   #
 The image runs as a non-root user, persists the database in `/data` and ships
 a health check against `/healthz`. `CMD` and `HEALTHCHECK` both read `$PORT`
 (default `8000`), so the container works on hosts that inject a port.
+
+Because the container binds `0.0.0.0`, set a bearer token whenever the port is
+reachable from outside the host:
+
+```bash
+docker run -p 8000:8000 -e UMEMB_API_KEY="$(openssl rand -hex 32)" -v "$PWD/data:/data" unified-memory-bot
+```
+
+Clients then send `Authorization: Bearer <key>`; `GET /healthz` stays open so
+the container health check keeps working. Also set `UMEMB_ALLOWED_ORIGINS` when
+a browser client calls the API from a non-loopback origin.
 
 ## How decisions are made
 
