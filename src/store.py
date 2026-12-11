@@ -1137,6 +1137,59 @@ class MemoryStore:
             ).fetchone()
         return int(row["n"])
 
+    def stats(self, namespace: str | None = None) -> dict[str, Any]:
+        """Return memory, lineage, namespace, and storage statistics."""
+        ns = validate_namespace(namespace) if namespace is not None else None
+        with self._lock:
+            total_memories = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) AS n FROM memories"
+                ).fetchone()["n"]
+            )
+            total_lineage = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) AS n FROM memory_lineage"
+                ).fetchone()["n"]
+            )
+            ns_rows = self._conn.execute(
+                "SELECT namespace, COUNT(*) AS n FROM memories"
+                " GROUP BY namespace ORDER BY namespace"
+            ).fetchall()
+            namespace_counts = {str(r["namespace"]): int(r["n"]) for r in ns_rows}
+            if ns is None:
+                active_memories = total_memories
+                lineage_count = total_lineage
+            else:
+                active_memories = namespace_counts.get(ns, 0)
+                lineage_count = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) AS n FROM memory_lineage WHERE namespace = ?",
+                        (ns,),
+                    ).fetchone()["n"]
+                )
+
+        db_bytes = 0
+        if self.db_path != ":memory:":
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(f"{self.db_path}{suffix}")
+                if p.exists():
+                    db_bytes += p.stat().st_size
+
+        return {
+            "namespace": ns,
+            "active_memories": active_memories,
+            "total_memories": total_memories,
+            "lineage_count": lineage_count,
+            "total_lineage": total_lineage,
+            "namespaces": sorted(namespace_counts.keys()),
+            "namespace_counts": namespace_counts,
+            "db_path": self.db_path,
+            "db_bytes": db_bytes,
+            "fts5": bool(self.fts_enabled),
+            "embedder": type(self.embedder).__name__,
+            "embedding_dim": int(self.embedder.dim),
+        }
+
     # ----------------------------------------------------------------- search
     def vector_search(
         self,
