@@ -12,6 +12,8 @@ import argparse
 import json
 import os
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
@@ -36,6 +38,9 @@ _COMMANDS = (
     "health",
     "version",
     "setup",
+    "status",
+    "inspect",
+    "bench",
 )
 
 
@@ -51,6 +56,82 @@ def _bot(db: str | None):
 def _print_json(value: Any) -> None:
     print(json.dumps(value, indent=2, ensure_ascii=False, default=str))
 
+
+def _use_color() -> bool:
+    return not os.environ.get("NO_COLOR") and sys.stdout.isatty()
+
+
+def _fmt_bytes(num_bytes: int | float) -> str:
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024.0 or unit == "TB":
+            return f"{int(size)} B" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{size:.1f} TB"
+
+
+def _score_badge(score: float) -> str:
+    text = f"{score:.3f}"
+    if not _use_color():
+        return text
+    if score >= 0.75:
+        return f"\033[32m{text}\033[0m"
+    if score >= 0.45:
+        return f"\033[33m{text}\033[0m"
+    return f"\033[31m{text}\033[0m"
+
+
+def _render_table(headers: Sequence[str], rows: Sequence[Sequence[Any]], title: str | None = None) -> str:
+    try:
+        from rich.console import Console
+        from rich.table import Table
+        from rich.text import Text
+
+        console = Console(no_color=not _use_color(), force_terminal=_use_color(), width=100)
+        table = Table(title=title, show_header=True, header_style="bold")
+        for h in headers:
+            table.add_column(str(h))
+        for row in rows:
+            table.add_row(*[Text.from_ansi(str(c)) for c in row])
+        with console.capture() as capture:
+            console.print(table)
+        return capture.get().rstrip("\n")
+    except ImportError:
+        str_rows = [[str(c) for c in row] for row in rows]
+        widths = [len(str(h)) for h in headers]
+        for row in str_rows:
+            for idx, cell in enumerate(row):
+                if idx < len(widths):
+                    widths[idx] = max(widths[idx], len(cell))
+        sep = "+-" + "-+-".join("-" * w for w in widths) + "-+"
+        lines: list[str] = []
+        if title:
+            lines.append(title)
+        lines.append(sep)
+        lines.append("| " + " | ".join(str(h).ljust(widths[i]) for i, h in enumerate(headers)) + " |")
+        lines.append(sep)
+        for row in str_rows:
+            lines.append("| " + " | ".join((row[i] if i < len(row) else "").ljust(widths[i]) for i in range(len(headers))) + " |")
+        lines.append(sep)
+        return "\n".join(lines)
+
+
+def _render_box(title: str, lines: Sequence[str]) -> str:
+    try:
+        from rich.console import Console
+        from rich.panel import Panel
+
+        console = Console(no_color=not _use_color(), force_terminal=_use_color(), width=100)
+        panel = Panel("\n".join(lines), title=title, expand=False)
+        with console.capture() as capture:
+            console.print(panel)
+        return capture.get().rstrip("\n")
+    except ImportError:
+        width = max([len(title) + 2, *(len(line) for line in lines)], default=20)
+        top = f"+-- {title} " + "-" * max(0, width - len(title) - 3) + "+"
+        bottom = "+" + "-" * (len(top) - 2) + "+"
+        body = [f"| {line.ljust(len(top) - 4)} |" for line in lines]
+        return "\n".join([top, *body, bottom])
 
 def _parse_metadata(pairs: Sequence[str]) -> dict[str, Any]:
     metadata: dict[str, Any] = {}
@@ -108,8 +189,18 @@ def _cmd_search(args: argparse.Namespace) -> int:
     if not hits:
         print(f"No memories above the similarity threshold in '{args.namespace}'.")
         return 0
+    rows = []
     for hit in hits:
-        print(f"{hit['score']:.3f}  {hit['id']}  {hit['text']}")
+        score = float(hit.get("score", 0.0))
+        vec_s = hit.get("vec_score", hit.get("vector_score"))
+        fts_s = hit.get("fts_score", hit.get("bm25_score"))
+        vec_str = f"{float(vec_s):.2f}" if vec_s is not None else "-"
+        fts_str = f"{float(fts_s):.2f}" if fts_s is not None else "-"
+        text = str(hit.get("text", "")).replace("\n", " ")
+        if len(text) > 72:
+            text = text[:69] + "..."
+        rows.append([_score_badge(score), f"{vec_str} / {fts_str}", str(hit.get("id", "-")), text])
+    print(_render_table(["Score", "Vec / FTS", "ID", "Memory"], rows, title=f"Search: {args.query!r} ({args.namespace})"))
     return 0
 
 
@@ -237,6 +328,126 @@ def _cmd_version(_args: argparse.Namespace) -> int:
     print(f"{_PROG} {__version__}")
     return 0
 
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    bot = _bot(args.db)
+    stats = bot.store.stats(namespace=args.namespace)
+    if args.json:
+        _print_json(stats)
+        return 0
+    lines = [
+        f"Version     : {__version__}",
+        f"Database    : {stats.get('db_path', '-')} ({_fmt_bytes(stats.get('db_bytes', 0))})",
+        f"Namespace   : {stats.get('namespace') or 'all'}",
+        f"Memories    : {stats.get('active_memories', 0)} active / {stats.get('total_memories', 0)} total",
+        f"Lineage     : {stats.get('lineage_count', 0)} ({stats.get('total_lineage', 0)} total)",
+        f"FTS5        : {'enabled' if stats.get('fts5') else 'disabled'}",
+        f"Embedder    : {stats.get('embedder', '-')} ({stats.get('embedding_dim', 0)}d)",
+    ]
+    print(_render_box("Unified Memory Bot Status", lines))
+    ns_counts = stats.get("namespace_counts") or {}
+    if ns_counts:
+        rows = [[ns, count] for ns, count in sorted(ns_counts.items())]
+        print(_render_table(["Namespace", "Active Memories"], rows))
+    return 0
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    bot = _bot(args.db)
+    mem = bot.get_memory(args.memory_id, namespace=args.namespace)
+    lineage = bot.memory_lineage(args.memory_id, namespace=args.namespace)
+    enriched: list[dict[str, Any]] = []
+    for item in lineage:
+        if isinstance(item, dict) and item.get("id"):
+            entry = bot.lineage_entry(str(item["id"]), namespace=args.namespace)
+            enriched.append(entry if isinstance(entry, dict) else item)
+        elif isinstance(item, dict):
+            enriched.append(item)
+    if mem is None and not enriched:
+        entry = bot.lineage_entry(args.memory_id, namespace=args.namespace)
+        if entry is None:
+            print(f"error: memory '{args.memory_id}' not found", file=sys.stderr)
+            return 1
+        enriched = [entry] if isinstance(entry, dict) else []
+    payload = {"memory": mem, "lineage": enriched or lineage}
+    if args.json:
+        _print_json(payload)
+        return 0
+    mem_dict = mem if isinstance(mem, dict) else {}
+    box_lines = [
+        f"ID        : {mem_dict.get('id', args.memory_id)}",
+        f"Namespace : {mem_dict.get('namespace', args.namespace or 'default')}",
+        f"Text      : {mem_dict.get('text', mem_dict.get('content', '(deleted or lineage-only)'))}",
+    ]
+    if mem_dict.get("created_at"):
+        box_lines.append(f"Created   : {mem_dict['created_at']}")
+    chain: list[str] = []
+    for item in payload["lineage"]:
+        if isinstance(item, dict):
+            node = str(item.get("memory_id") or item.get("id") or "?")
+            action = item.get("action") or item.get("event") or item.get("operation")
+            label = f"{node} ({action})" if action else node
+        else:
+            label = str(item)
+        if not chain or chain[-1] != label:
+            chain.append(label)
+    if not chain:
+        chain = [str(mem_dict.get("id", args.memory_id))]
+    box_lines.append(f"Lineage   : {' ──▶ '.join(chain)}")
+    print(_render_box(f"Memory Inspect: {args.memory_id}", box_lines))
+    return 0
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    from .server import UnifiedMemoryBot
+    try:
+        from .extractor import FactExtractor
+    except ImportError:
+        from .server import FactExtractor  # type: ignore[attr-defined]
+
+    count = max(1, int(args.count))
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = os.path.join(tmpdir, "bench.db")
+        bot = UnifiedMemoryBot(db_path=db_path, extractor=FactExtractor(mode="mock"))
+        t0 = time.perf_counter()
+        for idx in range(count):
+            bot.add(
+                f"User benchmark fact {idx}: prefers profile-{idx % 10} on port {8000 + idx}.",
+                namespace="bench",
+            )
+        add_elapsed = time.perf_counter() - t0
+        add_ops = count / max(add_elapsed, 1e-9)
+
+        n_queries = max(10, min(50, count))
+        latencies_ms: list[float] = []
+        for idx in range(n_queries):
+            q_start = time.perf_counter()
+            bot.search(f"profile-{idx % 10} port {8000 + idx}", namespace="bench", top_k=5)
+            latencies_ms.append((time.perf_counter() - q_start) * 1000.0)
+        latencies_ms.sort()
+        p50 = latencies_ms[len(latencies_ms) // 2]
+        p95 = latencies_ms[min(len(latencies_ms) - 1, int(len(latencies_ms) * 0.95))]
+
+    payload = {
+        "count": count,
+        "add_seconds": round(add_elapsed, 4),
+        "add_ops_per_sec": round(add_ops, 2),
+        "search_queries": n_queries,
+        "search_p50_ms": round(p50, 3),
+        "search_p95_ms": round(p95, 3),
+    }
+    if args.json:
+        _print_json(payload)
+        return 0
+    lines = [
+        f"Facts seeded   : {count}",
+        f"Add throughput : {payload['add_ops_per_sec']:.2f} ops/sec ({payload['add_seconds']:.3f}s)",
+        f"Search queries : {n_queries}",
+        f"Search p50     : {payload['search_p50_ms']:.3f} ms",
+        f"Search p95     : {payload['search_p95_ms']:.3f} ms",
+    ]
+    print(_render_box("Benchmark", lines))
+    return 0
 
 # --------------------------------------------------------------------- setup
 _STDIO_CONFIG = {
@@ -398,6 +609,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Which client's config block to print (default: generic)",
     )
     setup.set_defaults(func=_cmd_setup)
+
+    status_p = sub.add_parser("status", help="Show formatted memory store statistics")
+    status_p.add_argument("--json", action="store_true", help="Output raw JSON")
+    _add_common(status_p)
+    status_p.set_defaults(func=_cmd_status)
+
+    inspect_p = sub.add_parser("inspect", help="Inspect a memory and its lineage tree")
+    inspect_p.add_argument("memory_id")
+    inspect_p.add_argument("--json", action="store_true", help="Output raw JSON")
+    _add_common(inspect_p)
+    inspect_p.set_defaults(func=_cmd_inspect)
+
+    bench_p = sub.add_parser("bench", help="Run a local add + search throughput benchmark")
+    bench_p.add_argument("-c", "--count", type=int, default=200, help="Number of facts to seed (default: 200)")
+    bench_p.add_argument("--json", action="store_true", help="Output raw JSON")
+    bench_p.set_defaults(func=_cmd_bench)
     return parser
 
 
