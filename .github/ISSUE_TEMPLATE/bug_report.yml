@@ -1,0 +1,38 @@
+name: Bug report
+description: Report a bug in unified-memory-bot (store, extractor, resolver, retriever, CLI, or MCP/REST server)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for taking the time to report a bug! Please include reproduction steps and environment details below.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected instead.
+      placeholder: e.g., Searching with special characters returned an unexpected error...
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands, API payloads, or Python snippet to reproduce the issue.
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / logs
+      description: Paste any stderr JSON logs, HTTP error responses, or pytest tracebacks.
+      render: text
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Python version, OS, embedder (hashing / fastembed / openai), and package version (umemb version).
+      placeholder: Python 3.11.9, Ubuntu 24.04, hashing, v1.2.0
+    validations:
+      required: true
