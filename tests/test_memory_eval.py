@@ -2147,7 +2147,7 @@ class TestFlagshipUiAndCli:
         db_path = str(tmp_path / "cli.db")
         bot = UnifiedMemoryBot(db_path=db_path, extractor=FactExtractor(mode="mock"))
         added = bot.add_memory("User prefers dark mode in the editor.", namespace="default")
-        memory_id = added["memory"]["id"]
+        memory_id = added.memory["id"]
 
         assert cli.main(["status", "--db", db_path]) == 0
         out = capsys.readouterr().out
