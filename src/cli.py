@@ -422,7 +422,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         latencies_ms: list[float] = []
         for idx in range(n_queries):
             q_start = time.perf_counter()
-            bot.search(f"profile-{idx % 10} port {8000 + idx}", namespace="bench", top_k=5)
+            bot.search_memory(f"profile-{idx % 10} port {8000 + idx}", namespace="bench", limit=5)
             latencies_ms.append((time.perf_counter() - q_start) * 1000.0)
         latencies_ms.sort()
         p50 = latencies_ms[len(latencies_ms) // 2]
